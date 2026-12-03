@@ -2,12 +2,32 @@
 Matrix-free Krylov solvers. They only need:
   apply!(out, A, v)   operator action
   diagonal!(d, A)     for Jacobi preconditioning
-  dot_interior        global reductions (one Allreduce each in parallel)
+  interior_reduce2    fused device reductions (one Allreduce per call in parallel)
 
-Parallel note: each CG iteration does 1 operator application (1 halo exchange) and
-3 global reductions (p·Ap, |r|, r·z). The reductions are the synchronisation points
-that limit strong scaling; they can later be fused (e.g. pipelined/Chronopoulos-Gear CG).
+Fused preconditioned CG
+-----------------------
+Textbook PCG touches memory in many separate passes per iteration
+(Ap = A p; p·Ap; x += αp; r −= αAp; |r|; z = M⁻¹r; r·z; p = z + βp). Since stencil codes
+are memory-bound, time ≈ bytes moved, so we fuse passes:
+
+  pass 1  Ap = A p                                  read p,               write Ap     (2)
+  pass 2  p·Ap                                      read p, Ap                         (2)
+  pass 3  x += αp; r −= αAp; return (r·r, r·M⁻¹r)   read x, p, r, Ap, M⁻¹, write x, r  (7)
+  pass 4  p = M⁻¹r + βp                             read M⁻¹, r, p,       write p      (4)
+                                                                          total: 15 array passes
+
+versus 24 for the unfused version (see CG_PASSES_PER_ITERATION_UNFUSED). z = M⁻¹r is
+never stored. The two sums from pass 3 come back together, so in MPI they will share one
+Allreduce.
+
+Further fusion is possible (p·Ap inside the stencil kernel: 13 passes; pipelined or
+Chronopoulos–Gear CG to merge all reductions into one per iteration).
 =#
+
+"Array passes over the grid per fused CG iteration (memory-traffic model for T_eff)."
+const CG_PASSES_PER_ITERATION = 15
+"Array passes per iteration of the textbook (unfused) implementation, for comparison."
+const CG_PASSES_PER_ITERATION_UNFUSED = 24
 
 abstract type AbstractLinearSolver end
 
@@ -32,16 +52,39 @@ end
 
 struct CGWorkspace{F<:Field}
     r::F
-    z::F
     p::F
     Ap::F
     Minv::F
 end
 
-CGWorkspace(f::Field) = CGWorkspace(similar(f, :cg_r), similar(f, :cg_z), similar(f, :cg_p),
-                                    similar(f, :cg_Ap), similar(f, :cg_Minv))
+CGWorkspace(f::Field) = CGWorkspace(similar(f, :cg_r), similar(f, :cg_p), similar(f, :cg_Ap),
+                                    similar(f, :cg_Minv))
 
 workspace(::CG, f::Field) = CGWorkspace(f)
+
+# ---- fused per-cell kernels (called inside interior_reduce2 / map kernels) ----
+
+"r = b − Ap;  p = M⁻¹r;  returns (r·r, r·p)"
+@inline function _cg_init_cell(I, r, p, b, Ap, Minv)
+    @inbounds ri = b[I] - Ap[I]
+    @inbounds zi = Minv[I] * ri
+    @inbounds r[I] = ri
+    @inbounds p[I] = zi
+    return (ri * ri, ri * zi)
+end
+
+"x += αp;  r −= αAp;  returns (r·r, r·M⁻¹r)"
+@inline function _cg_update_cell(I, x, r, p, Ap, Minv, α)
+    @inbounds x[I] += α * p[I]
+    @inbounds ri = r[I] - α * Ap[I]
+    @inbounds r[I] = ri
+    @inbounds return (ri * ri, ri * Minv[I] * ri)
+end
+
+@kernel function cg_direction_kernel!(p, @Const(r), @Const(Minv), β, offset)
+    I = @index(Global, Cartesian) + offset
+    @inbounds p[I] = Minv[I] * r[I] + β * p[I]
+end
 
 """
     solve!(x, A, b, solver, workspace) -> SolveStats
@@ -49,40 +92,33 @@ workspace(::CG, f::Field) = CGWorkspace(f)
 Solve `A x = b` starting from the current `x`.
 """
 function solve!(x::Field, A, b::Field, s::CG, ws::CGWorkspace)
-    r, z, p, Ap, Minv = ws.r, ws.z, ws.p, ws.Ap, ws.Minv
+    r, p, Ap, Minv = ws.r, ws.p, ws.Ap, ws.Minv
+    d = x.decomp
+    T = eltype(x)
 
     if s.jacobi
         diagonal!(Minv, A)
-        @inbounds for I in interior_indices(Minv.decomp)
-            Minv.data[I] = inv(Minv.data[I])
-        end
+        interior(Minv) .= inv.(interior(Minv))
     else
         fill!(Minv.data, 0)
         interior(Minv) .= 1
     end
 
     apply!(Ap, A, x)
-    @. r.data = b.data - Ap.data
+    rr, rz = interior_reduce2(_cg_init_cell, d, r.data, p.data, b.data, Ap.data, Minv.data)
     tol = max(s.rtol * norm_interior(b), s.atol)
-    rnorm = norm_interior(r)
+    rnorm = sqrt(rr)
     rnorm <= tol && return SolveStats(0, rnorm, true)
-
-    @. z.data = Minv.data * r.data
-    copyto!(p, z)
-    rz = dot_interior(r, z)
 
     for k in 1:s.maxiter
         apply!(Ap, A, p)
-        α = rz / dot_interior(p, Ap)
-        @. x.data += α * p.data
-        @. r.data -= α * Ap.data
-        rnorm = norm_interior(r)
+        α = T(rz / dot_interior(p, Ap))
+        rr, rz_new = interior_reduce2(_cg_update_cell, d, x.data, r.data, p.data, Ap.data, Minv.data, α)
+        rnorm = sqrt(rr)
         rnorm <= tol && return SolveStats(k, rnorm, true)
-        @. z.data = Minv.data * r.data
-        rz_new = dot_interior(r, z)
-        β = rz_new / rz
+        β = T(rz_new / rz)
         rz = rz_new
-        @. p.data = z.data + β * p.data
+        launch_interior!(cg_direction_kernel!, d, p.data, r.data, Minv.data, β)
     end
     return SolveStats(s.maxiter, rnorm, false)
 end

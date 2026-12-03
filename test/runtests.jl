@@ -224,6 +224,75 @@ end
                      DiffusionSolver.relative_change(b1, b50)))
 end
 
+@testset "device reductions" begin
+    # cell counts that are not multiples of the workgroup size, 2D and 3D
+    for (D, N) in ((2, 37), (3, 11), (2, 16))
+        dc = SerialDecomposition(unit_grid(D, N))
+        a = set!(Field(:a, dc), x -> sin(3x[1]) + x[D]^2)
+        b = set!(Field(:b, dc), x -> cos(x[1] * x[D]))
+        A = host_interior(a); B = host_interior(b)
+        @test dot_interior(a, b) ≈ sum(A .* B) rtol = 1e-13
+        @test integrate(a) ≈ sum(A) * cell_volume(global_grid(dc)) rtol = 1e-13
+        @test DiffusionSolver.relative_change(a, b) ≈ sqrt(sum(abs2, A .- B) / sum(abs2, A)) rtol = 1e-12
+        # force the GPU code path (grid-stride kernel + shared-memory tree) on the CPU backend
+        KA = DiffusionSolver.KernelAbstractions
+        s = invoke(DiffusionSolver.local_reduce2,
+                   Tuple{KA.Backend,typeof(DiffusionSolver._dot_cell),typeof(dc),Type{Float64},
+                         typeof(a.data),typeof(b.data)},
+                   compute_backend(dc), DiffusionSolver._dot_cell, dc, Float64, a.data, b.data)
+        @test s[1] ≈ sum(A .* B) rtol = 1e-13
+    end
+end
+
+@testset "fused CG matches textbook PCG" begin
+    # reference: unfused Jacobi-PCG on host vectors, operator applied through the same apply!
+    dc = SerialDecomposition(unit_grid(2, 24))
+    bcs = BoundaryConditions((Dirichlet(0.0), Neumann(0.0)), (Dirichlet(0.0), Dirichlet(0.0)))
+    terms = (Diffusion(x -> 1 + x[1], dc), LinearReaction(0.5))
+    ctx = TermContext(dc, bcs, Dict{Symbol,Any}())
+    A = DiffusionSolver.ImplicitOperator(terms, ctx, 1.0, 0.01, Field(:tmp, dc))
+    b = set!(Field(:b, dc), x -> exp(x[1]) * sin(π * x[2]))
+    x = Field(:x, dc)
+    stats = DiffusionSolver.solve!(x, A, b, CG(rtol=1e-12), DiffusionSolver.workspace(CG(), x))
+
+    Ii = interior_indices(dc)
+    tmpin = Field(:in, dc); tmpout = Field(:out, dc)
+    function Aop(v)
+        fill!(tmpin.data, 0); tmpin.data[Ii] .= v
+        DiffusionSolver.apply!(tmpout, A, tmpin)
+        return tmpout.data[Ii]
+    end
+    dg = Field(:dg, dc); DiffusionSolver.diagonal!(dg, A); Minv = 1 ./ dg.data[Ii]
+    xr = zero(Minv); r = b.data[Ii] .- Aop(xr); z = Minv .* r; p = copy(z); rz = sum(r .* z)
+    iters = 0
+    for k in 1:1000
+        Ap = Aop(p); α = rz / sum(p .* Ap)
+        xr .+= α .* p; r .-= α .* Ap; iters = k
+        sqrt(sum(abs2, r)) <= 1e-12 * sqrt(sum(abs2, b.data[Ii])) && break
+        z = Minv .* r; rzn = sum(r .* z); p = z .+ (rzn / rz) .* p; rz = rzn
+    end
+    @test stats.converged
+    @test stats.iterations == iters
+    @test host_interior(x) ≈ xr rtol = 1e-10
+end
+
+@testset "single precision" begin
+    u2(x) = sin(π * x[1]) * sin(π * x[2])
+    errs = Float64[]
+    for N in (16, 32, 64)
+        g = CartesianGrid((N, N), (0, 0), (1, 1); T=Float32)
+        dc = SerialDecomposition(g)
+        u = Field(:u, dc)
+        @test eltype(u) == Float32
+        mp = MultiPhysicsProblem(FieldProblem(u, uniform_bcs(2, Dirichlet(0.0)),
+                                              (Diffusion(1.0f0), Source((x, t) -> 2π^2 * sin(π * x[1]) * sin(π * x[2])));
+                                              linsolver=CG(rtol=1e-6)))
+        solve_steady!(mp)
+        push!(errs, error_norms(u, u2).L2)
+    end
+    @test all(o -> isapprox(o, 2; atol=0.15), orders(errs))
+end
+
 @testset "VTK output" begin
     dc = SerialDecomposition(unit_grid(2, 4))
     u = set!(Field(:u, dc), x -> x[1])

@@ -2,8 +2,10 @@
 
 A modular, dimension-generic (2D/3D) diffusion solver in Julia, built to be compared against
 an existing lab solver. The current version is cell-centred finite volume on a Cartesian grid,
-matrix-free, with θ-method time integration and partitioned multiphysics coupling. A finite
-element version is planned as a second discretisation behind the same interfaces.
+matrix-free, with θ-method time integration and partitioned multiphysics coupling. Every cell
+loop is a [KernelAbstractions.jl](https://github.com/JuliaGPU/KernelAbstractions.jl) kernel,
+so the same code runs on CPU and on GPUs (CUDA, AMD, ...). A finite element version is
+planned as a second discretisation behind the same interfaces.
 
 ```julia
 using DiffusionSolver
@@ -21,17 +23,41 @@ write_vtk("u.vtk", u)
 Run the tests with `julia --project=. -e 'using Pkg; Pkg.test()'` and the example with
 `julia --project=. examples/gaussian_2d.jl`.
 
+## Running on a GPU
+
+Pick the backend when building the decomposition; nothing else changes:
+
+```julia
+using DiffusionSolver, CUDA
+decomp = SerialDecomposition(grid; backend=CUDABackend())
+```
+
+One-time setup and a CPU-vs-GPU correctness check plus benchmark (in WSL, repo root):
+
+```bash
+julia --project=@gpu -e 'using Pkg; Pkg.develop(path="."); Pkg.add("CUDA")'
+julia --project=@gpu benchmark/gpu_check.jl
+```
+
+**Rule for user functions.** Boundary data `g(x, t)`, sources `f(x, t)` and coupling
+functions run *inside* kernels. They may use plain math and capture numbers, tuples, or
+`const` globals. They may not read non-`const` globals, arrays on the host, or `Dict`s. The
+CPU backend compiles kernels the same way, so violations show up as an `InvalidIRError` on
+CPU too, before you ever reach the GPU. (`set!` initial conditions and `κ(x)` are evaluated
+on the host and have no restriction.)
+
 ## Architecture
 
 | File | Responsibility | Knows about parallelism? |
 |---|---|---|
 | `grid.jl` | global geometry (`N`, `lo`, `hi`, `h`) | no |
-| `decomposition.jl` | which cells this process owns; **all communication** | **yes, and only here** |
+| `decomposition.jl` | which cells this process owns; **all communication**; compute backend | **yes, and only here** |
+| `kernels.jl` | kernel launch helper; fused device reductions | backend-specific reduction (CPU loop vs GPU tree) |
 | `fields.jl` | scalar field with ghost layers; reductions over owned cells | through `global_sum` only |
 | `boundary_conditions.jl` | Dirichlet/Neumann through ghost cells | asks `is_physical_boundary` |
 | `terms.jl` | physics: `Diffusion`, `Source`, `LinearReaction`, `FieldCoupling` | no |
 | `operators.jl` | matrix-free `F(u)`, linearisation `F'(v)`, `J = αI − βF'` | no |
-| `linear_solvers.jl` | Jacobi-preconditioned CG | through `dot_interior` only |
+| `linear_solvers.jl` | fused Jacobi-preconditioned CG | through `interior_reduce2` only |
 | `time_integration.jl` | θ-method (forward Euler / CN / backward Euler) | no |
 | `problem.jl` | `FieldProblem`, `MultiPhysicsProblem` (partitioned) | no |
 | `io.jl` | legacy VTK output (serial) | yes (needs a parallel writer later) |
@@ -75,6 +101,43 @@ In the FE version, this is where SUPG gets attached.
 | Mass conservation, zero-flux boundaries | round-off | rel. err < 1e-10 |
 | Operator symmetry and matrix-free diagonal | exact | pass |
 | Coupled two-field MMS | 2 | 2.00 |
+| Fused CG vs textbook PCG | identical iterations | same iterations, solution to 1e-10 |
+| Device reductions (incl. GPU kernel path on CPU) | exact sums | pass |
+| Single precision (Float32) MMS | 2 | 2.00 |
+
+## Performance work (steps 1–2: GPU port and CG fusion)
+
+Stencil solvers are memory-bound, so time ≈ bytes moved. Two changes target that:
+
+- **One pass for the implicit operator.** The first implicit term writes
+  `out = αv − βLv` directly (read `v`, write `out`); earlier versions used three passes.
+- **Fused PCG.** The update `x += αp`, `r −= αAp` computes `r·r` and `r·M⁻¹r` in the same
+  pass, `z = M⁻¹r` is never stored, and the direction update is one kernel. That makes
+  15 array passes per iteration instead of 24. The two sums per update also mean one
+  `Allreduce` instead of two once MPI is in.
+- **Reductions.** GPUs use a grid-stride loop followed by a shared-memory tree. On CPU the
+  same kernel is slow, because barriers between emulated work-items are expensive, so CPU
+  reductions use a threaded Julia loop instead.
+
+`benchmark/bench_kernels.jl D N [cpu|cuda] [f64|f32]` reports time and effective
+throughput T_eff for the operator and for one CG iteration.
+
+Development container, 2 CPU cores, Float64:
+
+| Case | Version | Operator apply | CG iteration |
+|---|---|---|---|
+| 2D 1024² | v0.1 serial loops | 2.20 ms | 8.73 ms |
+| 2D 1024² | v0.2 KernelAbstractions + fused CG | 0.83 ms | 4.67 ms |
+| 3D 96³ | v0.1 serial loops | 2.13 ms | 8.35 ms |
+| 3D 96³ | v0.2 KernelAbstractions + fused CG | 0.89 ms | 4.40 ms |
+
+That is about 2.5× faster for the operator and 1.9× for CG on CPU. GPU numbers come from
+`benchmark/gpu_check.jl`.
+
+**Next fusion steps:**
+- Compute `p·Ap` inside the stencil kernel, bringing CG to 13 passes per iteration.
+- Use pipelined (Chronopoulos–Gear) CG to get one reduction per iteration.
+- Multigrid preconditioning, if the iteration counts at the target Δt call for it.
 
 ## Roadmap to distributed memory (MPI)
 
@@ -110,11 +173,10 @@ dependency) so serial users don't need MPI. Work in Linux/WSL; MPI.jl ships its 
      messages are in flight, then do the boundary rim.
    - Each CG iteration costs one halo exchange plus three `Allreduce`s. The reductions are
      what eventually limit scaling, and pipelined CG can reduce them.
-8. **Later.**
-   - Threads and GPU: every kernel loops over `interior_indices`, so swapping those loops
-     for KernelAbstractions.jl kernels is a local change. WaterLily.jl takes this approach.
-   - Multigrid preconditioning: needed to keep CG iteration counts flat as the mesh is
-     refined. Jacobi-CG iterations grow like O(N).
+8. **GPUs across ranks.** Kernels already run on GPUs. For multi-GPU, the halo slabs live in
+   device memory: with CUDA-aware MPI, pass device buffers to MPI directly; otherwise,
+   stage them through host buffers. Pick one GPU per rank with `CUDA.device!(local_rank)`.
+   ImplicitGlobalGrid.jl is a good reference for doing this efficiently.
 
 ## Comparing against the lab solver: things to find out
 

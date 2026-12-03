@@ -18,15 +18,10 @@ const N = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : (D == 2 ? 1024 : 96)
 const DEVICE = length(ARGS) >= 3 ? ARGS[3] : "cpu"
 const T = length(ARGS) >= 4 ? (ARGS[4] == "f32" ? Float32 : Float64) : Float64
 
-# backend selection (only meaningful for the KernelAbstractions version)
-backend_kw = if DEVICE == "cuda"
-    @eval using CUDA
-    (; backend=CUDA.CUDABackend())
-elseif isdefined(DiffusionSolver, :default_backend)
-    (; backend=DiffusionSolver.default_backend())
-else
-    (;)
-end
+# backend selection: load CUDA in its own top-level statement (world-age rules)
+DEVICE == "cuda" && @eval using CUDA
+backend_kw = DEVICE == "cuda" ? (; backend=getfield(Main, :CUDA).CUDABackend()) :
+             isdefined(DiffusionSolver, :default_backend) ? (; backend=DiffusionSolver.default_backend()) : (;)
 
 sync() = isdefined(DiffusionSolver, :synchronize_backend) ? DiffusionSolver.synchronize_backend(decomp) : nothing
 

@@ -31,7 +31,7 @@ function write_vtk(filename::AbstractString, fields::Field{D}...) where {D}
         for f in fields
             println(io, "SCALARS ", f.name, " double 1")
             println(io, "LOOKUP_TABLE default")
-            for v in interior(f)   # column-major = x fastest, as VTK expects
+            for v in host_interior(f)   # column-major = x fastest, as VTK expects
                 @printf(io, "%.10e\n", v)
             end
         end

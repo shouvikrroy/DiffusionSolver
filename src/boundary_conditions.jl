@@ -12,6 +12,10 @@ For a boundary face between owned cell I and ghost cell G (spacing h):
 Only faces that `is_physical_boundary` reports are filled here. Faces shared with a
 neighbouring process are filled by `exchange_halo!`. Corner/edge ghosts are never
 filled because the 2nd-order diffusion stencil does not read them.
+
+BC data `g` may be a number or a function g(x, t). Functions are evaluated inside a
+device kernel, so on a GPU they must be GPU-compatible (plain math, closures over
+numbers/tuples are fine; closures over host arrays or Dicts are not).
 =#
 
 abstract type AbstractBC end
@@ -47,6 +51,10 @@ Neumann: u_G = u_I removes it.
 diag_weight(::Dirichlet) = 2
 diag_weight(::Neumann) = 0
 
+# ghost value from (interior value, BC data, spacing):  kernel-side rules
+@inline ghost_value(::Dirichlet, uI, g, h) = 2g - uI
+@inline ghost_value(::Neumann, uI, g, h) = uI + h * g
+
 """
     BoundaryConditions((low1, high1), (low2, high2), ...)
 
@@ -68,28 +76,23 @@ uniform_bcs(D::Integer, bc::AbstractBC) = BoundaryConditions(ntuple(_ -> (bc, bc
 Base.getindex(b::BoundaryConditions, dim::Integer, side::Integer) = b.faces[dim][side]
 Base.ndims(::BoundaryConditions{D}) where {D} = D
 
-function fill_face!(A::AbstractArray{T,D}, bc::Dirichlet, decomp, dim, side, t,
-                    homogeneous::Bool) where {T,D}
-    σ = side == 1 ? -1 : 1
-    e = unit(Val(D), dim)
-    @inbounds for I in face_indices(decomp, dim, side)
-        G = I + σ * e
-        g = homogeneous ? zero(T) : T(evalbc(bc.g, face_center(decomp, I, dim, side), t))
-        A[G] = 2g - A[I]
-    end
-    return A
+@kernel function bc_face_kernel!(A::AbstractArray{T}, bc, geom, dim, side, ghost_step, h, t,
+                                 homogeneous, face_offset) where {T}
+    J = @index(Global, Cartesian)
+    I = J + face_offset
+    G = I + ghost_step
+    g = homogeneous ? zero(T) : T(evalbc(bc.g, face_center(geom, I, dim, side), t))
+    @inbounds A[G] = ghost_value(bc, A[I], g, h)
 end
 
-function fill_face!(A::AbstractArray{T,D}, bc::Neumann, decomp, dim, side, t,
+function fill_face!(A::AbstractArray{T,D}, bc::AbstractBC, decomp, dim, side, t,
                     homogeneous::Bool) where {T,D}
-    σ = side == 1 ? -1 : 1
-    e = unit(Val(D), dim)
+    face = face_indices(decomp, dim, side)
+    face_offset = first(face) - oneunit(first(face))
+    ghost_step = (side == 1 ? -1 : 1) * unit(Val(D), dim)
     h = global_grid(decomp).h[dim]
-    @inbounds for I in face_indices(decomp, dim, side)
-        G = I + σ * e
-        g = homogeneous ? zero(T) : T(evalbc(bc.g, face_center(decomp, I, dim, side), t))
-        A[G] = A[I] + h * g
-    end
+    bc_face_kernel!(compute_backend(decomp))(A, bc, geometry(decomp), dim, side, ghost_step,
+                                             h, t, homogeneous, face_offset; ndrange=size(face))
     return A
 end
 
@@ -104,9 +107,11 @@ operator (used inside the linear solver) needs.
 """
 function fill_ghosts!(f::Field{D}, bcs::BoundaryConditions{D}, t; homogeneous::Bool=false) where {D}
     exchange_halo!(f.decomp, f.data)
+    # never hand `nothing` to a device kernel: even an unreachable g(x, nothing) must compile
+    tk = (homogeneous || t === nothing) ? zero(eltype(f)) : t
     for dim in 1:D, side in 1:2
         if is_physical_boundary(f.decomp, dim, side)
-            fill_face!(f.data, bcs[dim, side], f.decomp, dim, side, t, homogeneous)
+            fill_face!(f.data, bcs[dim, side], f.decomp, dim, side, tk, homogeneous)
         end
     end
     return f

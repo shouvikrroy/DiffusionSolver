@@ -5,15 +5,24 @@ Physics is written as a sum of terms:
 
 Each term implements (defaults below are for purely explicit terms):
 
-    rhs!(out, term, u, ctx, t)       out .+= term(u, t) on owned cells.
-                                     u's ghosts are already filled (BCs at time t).
-    jvp!(out, term, v, ctx)          out .+= (d term / du) * v   (linearised action).
-                                     v's ghosts are filled with HOMOGENEOUS BCs.
-    add_diagonal!(diag, term, ctx)   diag .+= diagonal of (d term / du)  (for Jacobi).
+    rhs!(out, term, u, ctx, t)
+        out .+= term(u, t) on owned cells. u's ghosts are already filled (BCs at time t).
+
+    jvp!(out, term, v, ctx, scale, c1, accumulate)
+        Linearised action, written so the implicit operator J v = α v − β Σ L_k v
+        needs ONE pass over memory for the common single-term case:
+            out[I] = (accumulate ? out[I] : 0) + c1 * v[I] + scale * (L_k v)[I]
+        v's ghosts are filled with HOMOGENEOUS BCs.
+
+    add_diagonal!(diag, term, ctx)   diag .+= diagonal of L_k (for Jacobi).
     is_implicit(term)                does the term enter the implicit operator?
     is_symmetric(term)               is its linearisation symmetric? (CG needs this)
     required_ghost_width(term)       stencil radius.
     stable_dt(term, decomp)          explicit stability limit (Inf if none).
+
+All cell loops are KernelAbstractions kernels, so every term runs unchanged on CPU
+threads or a GPU. Functions supplied by the user (κ(x) excepted, which is evaluated once
+on the host) are called inside kernels and must be GPU-compatible when running on a GPU.
 
 Adding physics = adding a struct + these methods. Nothing else changes.
 
@@ -52,12 +61,16 @@ end
 
 rhs!(out::Field, term::AbstractTerm, u::Field, ctx::TermContext, t) =
     error("rhs! not implemented for $(typeof(term))")
-jvp!(out::Field, ::AbstractTerm, v::Field, ::TermContext) = out
+jvp!(out::Field, term::AbstractTerm, v::Field, ctx::TermContext, scale, c1, accumulate) =
+    error("jvp! not implemented for implicit term $(typeof(term))")
 add_diagonal!(diag::Field, ::AbstractTerm, ::TermContext) = diag
 is_implicit(::AbstractTerm) = false
 is_symmetric(::AbstractTerm) = true
 required_ghost_width(::AbstractTerm) = 1
 stable_dt(::AbstractTerm, ::AbstractDecomposition) = Inf
+
+@inline _base(out, I, v, c1, accumulate) =
+    @inbounds((accumulate ? out[I] : zero(eltype(out))) + c1 * v[I])
 
 # ----------------------------------------------------------------------------
 # Diffusion:  div(κ grad u)
@@ -69,8 +82,8 @@ stable_dt(::AbstractTerm, ::AbstractDecomposition) = Inf
 
 Finite-volume diffusion `∇·(κ∇u)` on the 2D+1 point stencil (5-point in 2D,
 7-point in 3D). Variable κ is stored at cell centres (ghosts included, evaluated
-directly from the function, so no communication is needed) and averaged to faces
-with the harmonic mean, which is the flux-continuous choice for jumps in κ.
+once on the host and copied to the device, so no communication is needed) and averaged
+to faces with the harmonic mean, which is the flux-continuous choice for jumps in κ.
 """
 struct Diffusion{K} <: AbstractTerm
     κ::K
@@ -82,42 +95,64 @@ function Diffusion(κfun::Function, decomp::AbstractDecomposition)
     for I in CartesianIndices(K)
         K[I] = κfun(cell_center(decomp, I))
     end
-    return Diffusion(K)
+    return Diffusion(to_device(decomp, K))
 end
 
 is_implicit(::Diffusion) = true
 
 @inline face_kappa(κ::Number, I, J) = κ
 @inline function face_kappa(κ::AbstractArray, I, J)
-    a = κ[I]
-    b = κ[J]
+    @inbounds a = κ[I]
+    @inbounds b = κ[J]
     return 2a * b / (a + b)
 end
 
-"out[I] += sum_d (1/h_d^2) [κ_{+}(u[I+e]-u[I]) - κ_{-}(u[I]-u[I-e])]"
-function diffusion_kernel!(out::AbstractArray{T,D}, κ, u::AbstractArray{T,D},
-                           decomp::AbstractDecomposition{D}) where {T,D}
-    h = global_grid(decomp).h
-    ih2 = ntuple(d -> inv(h[d]^2), Val(D))
-    @inbounds for I in interior_indices(decomp)
-        acc = zero(T)
-        uI = u[I]
-        for d in 1:D
-            e = unit(Val(D), d)
-            Ip = I + e
-            Im = I - e
-            acc += (face_kappa(κ, I, Ip) * (u[Ip] - uI) - face_kappa(κ, Im, I) * (uI - u[Im])) * ih2[d]
-        end
-        out[I] += acc
+"Σ_d (1/h_d²) [κ₊(v[I+e] − v[I]) − κ₋(v[I] − v[I−e])]"
+@inline function laplacian_cell(v::AbstractArray{T,D}, κ, ih2, I) where {T,D}
+    acc = zero(T)
+    @inbounds vI = v[I]
+    for d in 1:D
+        e = unit(Val(D), d)
+        Ip = I + e
+        Im = I - e
+        @inbounds acc += (face_kappa(κ, I, Ip) * (v[Ip] - vI) - face_kappa(κ, Im, I) * (vI - v[Im])) * ih2[d]
     end
+    return acc
+end
+
+@kernel function diffusion_kernel!(out, @Const(v), κ, ih2, scale, c1, accumulate, offset)
+    I = @index(Global, Cartesian) + offset
+    @inbounds out[I] = _base(out, I, v, c1, accumulate) + scale * laplacian_cell(v, κ, ih2, I)
+end
+
+inv_h2(decomp::AbstractDecomposition{D}) where {D} =
+    ntuple(d -> inv(global_grid(decomp).h[d]^2), Val(D))
+
+function rhs!(out::Field, term::Diffusion, u::Field, ctx::TermContext, t)
+    T = eltype(out)
+    launch_interior!(diffusion_kernel!, ctx.decomp, out.data, u.data, term.κ, inv_h2(ctx.decomp),
+                     one(T), zero(T), true)
     return out
 end
 
-rhs!(out::Field, term::Diffusion, u::Field, ctx::TermContext, t) =
-    (diffusion_kernel!(out.data, term.κ, u.data, ctx.decomp); out)
+function jvp!(out::Field, term::Diffusion, v::Field, ctx::TermContext, scale, c1, accumulate)
+    T = eltype(out)
+    launch_interior!(diffusion_kernel!, ctx.decomp, out.data, v.data, term.κ, inv_h2(ctx.decomp),
+                     T(scale), T(c1), accumulate)
+    return out
+end
 
-jvp!(out::Field, term::Diffusion, v::Field, ctx::TermContext) =
-    (diffusion_kernel!(out.data, term.κ, v.data, ctx.decomp); out)
+@kernel function diffusion_diag_kernel!(dg::AbstractArray{T,D}, κ, ih2, w, n, ng, offset) where {T,D}
+    I = @index(Global, Cartesian) + offset
+    acc = zero(T)
+    for d in 1:D
+        e = unit(Val(D), d)
+        wm = I[d] == ng + 1 ? w[d][1] : one(T)
+        wp = I[d] == ng + n[d] ? w[d][2] : one(T)
+        acc -= (wm * face_kappa(κ, I - e, I) + wp * face_kappa(κ, I, I + e)) * ih2[d]
+    end
+    @inbounds dg[I] += acc
+end
 
 function add_diagonal!(diag::Field{D}, term::Diffusion, ctx::TermContext) where {D}
     decomp = ctx.decomp
@@ -126,27 +161,9 @@ function add_diagonal!(diag::Field{D}, term::Diffusion, ctx::TermContext) where 
     # physical boundaries depend on the BC type (Dirichlet 2, Neumann 0)
     w = ntuple(dim -> ntuple(side -> is_physical_boundary(decomp, dim, side) ?
                                      T(diag_weight(ctx.bcs[dim, side])) : one(T), 2), Val(D))
-    diffusion_diag_kernel!(diag.data, term.κ, decomp, w)
+    launch_interior!(diffusion_diag_kernel!, decomp, diag.data, term.κ, inv_h2(decomp), w,
+                     local_size(decomp), ghost_width(decomp))
     return diag
-end
-
-function diffusion_diag_kernel!(dg::AbstractArray{T,D}, κ, decomp::AbstractDecomposition{D},
-                                w) where {T,D}
-    h = global_grid(decomp).h
-    ng = ghost_width(decomp)
-    n = local_size(decomp)
-    @inbounds for I in interior_indices(decomp)
-        acc = zero(T)
-        for d in 1:D
-            e = unit(Val(D), d)
-            ih2 = inv(h[d]^2)
-            wm = I[d] == ng + 1 ? w[d][1] : one(T)
-            wp = I[d] == ng + n[d] ? w[d][2] : one(T)
-            acc -= (wm * face_kappa(κ, I - e, I) + wp * face_kappa(κ, I, I + e)) * ih2
-        end
-        dg[I] += acc
-    end
-    return dg
 end
 
 function stable_dt(term::Diffusion, decomp::AbstractDecomposition{D}) where {D}
@@ -162,7 +179,7 @@ end
 """
     Source(f)
 
-Volumetric source. `f` is a number or `f(x, t)`.
+Volumetric source. `f` is a number or `f(x, t)` (GPU-compatible on GPU backends).
 """
 struct Source{F} <: AbstractTerm
     f::F
@@ -171,11 +188,13 @@ end
 @inline evalsource(f::Number, x, t) = f
 @inline evalsource(f::Function, x, t) = f(x, t)
 
+@kernel function source_kernel!(out::AbstractArray{T}, f, geom, t, offset) where {T}
+    I = @index(Global, Cartesian) + offset
+    @inbounds out[I] += T(evalsource(f, cell_center(geom, I), t))
+end
+
 function rhs!(out::Field, term::Source, u::Field, ctx::TermContext, t)
-    T = eltype(out)
-    @inbounds for I in interior_indices(ctx.decomp)
-        out.data[I] += T(evalsource(term.f, cell_center(ctx.decomp, I), t))
-    end
+    launch_interior!(source_kernel!, ctx.decomp, out.data, term.f, geometry(ctx.decomp), t)
     return out
 end
 
@@ -195,20 +214,25 @@ end
 
 is_implicit(::LinearReaction) = true
 
+@kernel function reaction_kernel!(out, @Const(v), k, scale, c1, accumulate, offset)
+    I = @index(Global, Cartesian) + offset
+    @inbounds out[I] = _base(out, I, v, c1, accumulate) - scale * k * v[I]
+end
+
 function rhs!(out::Field, term::LinearReaction, u::Field, ctx::TermContext, t)
-    @inbounds for I in interior_indices(ctx.decomp)
-        out.data[I] -= term.k * u.data[I]
-    end
+    T = eltype(out)
+    launch_interior!(reaction_kernel!, ctx.decomp, out.data, u.data, T(term.k), one(T), zero(T), true)
     return out
 end
 
-jvp!(out::Field, term::LinearReaction, v::Field, ctx::TermContext) =
-    rhs!(out, term, v, ctx, nothing)
+function jvp!(out::Field, term::LinearReaction, v::Field, ctx::TermContext, scale, c1, accumulate)
+    T = eltype(out)
+    launch_interior!(reaction_kernel!, ctx.decomp, out.data, v.data, T(term.k), T(scale), T(c1), accumulate)
+    return out
+end
 
 function add_diagonal!(diag::Field, term::LinearReaction, ctx::TermContext)
-    @inbounds for I in interior_indices(ctx.decomp)
-        diag.data[I] -= term.k
-    end
+    interior(diag) .-= term.k
     return diag
 end
 
@@ -232,15 +256,14 @@ end
 
 FieldCoupling(f, sources::Symbol...) = FieldCoupling(f, sources)
 
-function rhs!(out::Field, term::FieldCoupling, u::Field, ctx::TermContext, t)
-    arrays = map(s -> ctx.fields[s].data, term.sources)
-    coupling_kernel!(out.data, term.f, arrays, ctx.decomp, t)
-    return out
+@kernel function coupling_kernel!(out::AbstractArray{T}, f, arrays, geom, t, offset) where {T}
+    I = @index(Global, Cartesian) + offset
+    vals = map(a -> @inbounds(a[I]), arrays)
+    @inbounds out[I] += T(f(cell_center(geom, I), t, vals...))
 end
 
-function coupling_kernel!(out::AbstractArray{T}, f, arrays, decomp, t) where {T}
-    @inbounds for I in interior_indices(decomp)
-        out[I] += T(f(cell_center(decomp, I), t, map(a -> a[I], arrays)...))
-    end
+function rhs!(out::Field, term::FieldCoupling, u::Field, ctx::TermContext, t)
+    arrays = map(s -> ctx.fields[s].data, term.sources)
+    launch_interior!(coupling_kernel!, ctx.decomp, out.data, term.f, arrays, geometry(ctx.decomp), t)
     return out
 end

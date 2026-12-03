@@ -1,0 +1,52 @@
+# Correctness check of the GPU backend against the CPU backend, then a benchmark.
+#
+# One-time setup (WSL, from the repo root):
+#   julia --project=@gpu -e 'using Pkg; Pkg.develop(path="."); Pkg.add("CUDA")'
+# Run:
+#   julia --project=@gpu benchmark/gpu_check.jl
+#
+# The same problems are solved on CPU and GPU; results must agree to round-off and
+# CG iteration counts must match (or differ by at most one, since reductions sum in a
+# different order).
+
+using DiffusionSolver
+using CUDA
+using Printf
+
+CUDA.functional() || error("CUDA is not functional on this machine")
+println("GPU: ", CUDA.name(CUDA.device()))
+
+function solve_case(backend, D, N; T=Float64)
+    g = CartesianGrid(ntuple(_ -> N, D), ntuple(_ -> 0.0, D), ntuple(_ -> 1.0, D); T=T)
+    dc = SerialDecomposition(g; backend=backend)
+    u = Field(:u, dc)
+    v = Field(:v, dc)
+    set!(u, x -> sin(π * x[1]) * sin(π * x[2]))
+    bc_u = BoundaryConditions(((Dirichlet(0.0), Neumann((x, t) -> x[2])),
+                               ntuple(_ -> (Dirichlet(0.0), Dirichlet(0.0)), D - 1)...)...)
+    bc_v = uniform_bcs(D, Dirichlet(0.0))
+    pu = FieldProblem(u, bc_u, (Diffusion(x -> 1 + x[1], dc), LinearReaction(0.5),
+                                Source((x, t) -> exp(-t) * x[1]));
+                      linsolver=CG(rtol=1e-10))
+    pv = FieldProblem(v, bc_v, (Diffusion(0.5), FieldCoupling((x, t, uu) -> 2uu, :u));
+                      linsolver=CG(rtol=1e-10))
+    mp = MultiPhysicsProblem(pu, pv; integrator=CrankNicolson(), coupling_iterations=2)
+    run!(mp, 0.05, 0.01)
+    return host_interior(u), host_interior(v), pu.last_stats.iterations, pv.last_stats.iterations
+end
+
+println("\nCPU vs GPU agreement (coupled 2-field problem, variable κ, mixed BCs, CN):")
+for (D, N) in ((2, 128), (3, 32))
+    uc, vc, iuc, ivc = solve_case(DiffusionSolver.default_backend(), D, N)
+    ug, vg, iug, ivg = solve_case(CUDA.CUDABackend(), D, N)
+    du = maximum(abs, uc .- ug) / maximum(abs, uc)
+    dv = maximum(abs, vc .- vg) / maximum(abs, vc)
+    ok = du < 1e-9 && dv < 1e-9 && abs(iuc - iug) <= 1 && abs(ivc - ivg) <= 1
+    @printf("  %dD N=%-4d  rel. diff u = %.1e, v = %.1e   CG its CPU (%d,%d) GPU (%d,%d)   %s\n",
+            D, N, du, dv, iuc, ivc, iug, ivg, ok ? "OK" : "MISMATCH")
+end
+
+println("\nThroughput (compare T_eff with your measured copy bandwidth, ~401 GB/s on the RTX 3070):")
+for (D, N, prec) in ((3, 256, "f64"), (3, 256, "f32"), (2, 4096, "f64"))
+    run(`$(Base.julia_cmd()) --project=$(Base.active_project()) $(joinpath(@__DIR__, "bench_kernels.jl")) $D $N cuda $prec`)
+end

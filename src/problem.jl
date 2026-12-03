@@ -135,18 +135,6 @@ function theta_update!(fp::FieldProblem, ctx::TermContext, θ, Δt, t_new)
     return nonlinear_solve!(fp, ctx, one(θ), θ * Δt, t_new)
 end
 
-function relative_change(a::Field, b::Field)
-    num = zero(eltype(a))
-    den = zero(eltype(a))
-    @inbounds for I in interior_indices(a.decomp)
-        num += (a.data[I] - b.data[I])^2
-        den += a.data[I]^2
-    end
-    num = global_sum(a.decomp, num)
-    den = global_sum(a.decomp, den)
-    return sqrt(num / max(den, floatmin(den)))
-end
-
 """
     step!(mp, Δt)
 

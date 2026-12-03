@@ -7,6 +7,8 @@ Layers (each one swappable without touching the others):
 
     grid.jl                 global Cartesian grid geometry
     decomposition.jl        who owns which cells + ALL communication (serial now, MPI later)
+                            + the compute backend (CPU threads, CUDA, ...)
+    kernels.jl              kernel launch helpers and fused device reductions
     fields.jl               a scalar field stored with ghost layers, interior-only reductions
     boundary_conditions.jl  physical BCs imposed through ghost cells
     terms.jl                physics as a sum of terms: Diffusion, Source, LinearReaction, FieldCoupling
@@ -20,9 +22,11 @@ module DiffusionSolver
 
 using LinearAlgebra
 using Printf
+using KernelAbstractions
 
 include("grid.jl")
 include("decomposition.jl")
+include("kernels.jl")
 include("fields.jl")
 include("boundary_conditions.jl")
 include("terms.jl")
@@ -36,10 +40,11 @@ include("io.jl")
 export CartesianGrid, cell_volume, ncells
 export AbstractDecomposition, SerialDecomposition
 export global_grid, ghost_width, local_size, global_offset, is_physical_boundary,
-       exchange_halo!, global_sum, global_max, rank, nranks, is_root,
-       interior_indices, cell_center
+       exchange_halo!, global_sum, global_max, rank, nranks, is_root, compute_backend,
+       default_backend, synchronize_backend, interior_indices, cell_center
 # fields
-export Field, interior, set!, dot_interior, norm_interior, integrate, error_norms
+export Field, interior, to_host, host_interior, set!, dot_interior, norm_interior,
+       integrate, error_norms
 # boundary conditions
 export AbstractBC, Dirichlet, Neumann, BoundaryConditions, uniform_bcs, fill_ghosts!
 # physics

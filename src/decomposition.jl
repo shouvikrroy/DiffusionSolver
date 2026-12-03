@@ -1,5 +1,7 @@
 #=
-Domain decomposition: the ONLY place in the code that knows about parallelism.
+Domain decomposition: the ONLY place in the code that knows about parallelism,
+both across processes (MPI, later) and on the node (CPU threads / GPU, via the
+KernelAbstractions backend stored here).
 
 Every other layer talks to the decomposition through the interface below.
 Serial execution is just the trivial decomposition: one block, all faces physical,
@@ -26,8 +28,9 @@ Interface every decomposition must implement:
 | `global_offset(d)`                      | `NTuple{D,Int}` global index of first owned cell - 1  |
 | `is_physical_boundary(d, dim, side)`    | `true` if that face of the local block is a domain boundary (`side` 1 = low, 2 = high) |
 | `exchange_halo!(d, A)`                  | fill ghost cells shared with neighbour processes      |
-| `global_sum(d, x)`, `global_max(d, x)`  | reductions over all processes                         |
+| `global_sum(d, x)`, `global_max(d, x)`  | reductions over all processes (`x` may be a tuple)    |
 | `rank(d)`, `nranks(d)`                  | process id (0-based) and count                        |
+| `compute_backend(d)`                    | KernelAbstractions backend: `CPU()`, `CUDABackend()`, ... |
 """
 abstract type AbstractDecomposition{D} end
 
@@ -41,26 +44,32 @@ function global_sum end
 function global_max end
 function rank end
 function nranks end
+function compute_backend end
 
 is_root(d::AbstractDecomposition) = rank(d) == 0
+
+"Default compute backend: KernelAbstractions' CPU backend."
+default_backend() = KernelAbstractions.CPU()
 
 # ----------------------------------------------------------------------------
 # Serial decomposition
 # ----------------------------------------------------------------------------
 
 """
-    SerialDecomposition(grid; ghost_width=1)
+    SerialDecomposition(grid; ghost_width=1, backend=default_backend())
 
 Single process owns the whole grid. Every block face is a physical boundary.
+`backend` selects where arrays live and kernels run, e.g. `CUDABackend()` from CUDA.jl.
 """
-struct SerialDecomposition{D,T} <: AbstractDecomposition{D}
+struct SerialDecomposition{D,T,B} <: AbstractDecomposition{D}
     grid::CartesianGrid{D,T}
     ng::Int
+    backend::B
 end
 
-function SerialDecomposition(grid::CartesianGrid; ghost_width::Integer=1)
+function SerialDecomposition(grid::CartesianGrid; ghost_width::Integer=1, backend=default_backend())
     ghost_width >= 1 || throw(ArgumentError("ghost_width must be at least 1"))
-    return SerialDecomposition(grid, Int(ghost_width))
+    return SerialDecomposition(grid, Int(ghost_width), backend)
 end
 
 global_grid(d::SerialDecomposition) = d.grid
@@ -73,6 +82,7 @@ global_sum(::SerialDecomposition, x) = x
 global_max(::SerialDecomposition, x) = x
 rank(::SerialDecomposition) = 0
 nranks(::SerialDecomposition) = 1
+compute_backend(d::SerialDecomposition) = d.backend
 
 # ----------------------------------------------------------------------------
 # Generic helpers, written only against the interface above
@@ -83,6 +93,20 @@ Base.ndims(::AbstractDecomposition{D}) where {D} = D
 
 "Size of the local array including ghost layers."
 array_size(d::AbstractDecomposition) = local_size(d) .+ 2 * ghost_width(d)
+
+"Allocate a zeroed local array (ghosts included) on the decomposition's backend."
+allocate(d::AbstractDecomposition, ::Type{T}=eltype(d)) where {T} =
+    KernelAbstractions.zeros(compute_backend(d), T, array_size(d)...)
+
+"Copy a host array to the decomposition's backend."
+function to_device(d::AbstractDecomposition, A::Array)
+    B = KernelAbstractions.allocate(compute_backend(d), eltype(A), size(A)...)
+    copyto!(B, A)
+    return B
+end
+
+"Block until all kernels launched on the backend have finished (needed for timing)."
+synchronize_backend(d::AbstractDecomposition) = KernelAbstractions.synchronize(compute_backend(d))
 
 "CartesianIndices of the owned (non-ghost) cells in the local array."
 function interior_indices(d::AbstractDecomposition{D}) where {D}
@@ -102,25 +126,46 @@ end
 "Unit CartesianIndex in direction `dim`."
 @inline unit(::Val{D}, dim::Integer) where {D} = CartesianIndex(ntuple(k -> k == dim ? 1 : 0, Val(D)))
 
-"""
-    cell_center(d, I)
+# ----------------------------------------------------------------------------
+# Local geometry: a small isbits struct that kernels can carry onto the GPU
+# ----------------------------------------------------------------------------
 
-Physical coordinates of the centre of local cell `I` (works for ghost cells too,
-which simply lie outside the local block).
 """
-@inline function cell_center(d::AbstractDecomposition{D}, I::CartesianIndex{D}) where {D}
-    g = global_grid(d)
-    T = eltype(g)
-    ng = ghost_width(d)
-    off = global_offset(d)
-    return ntuple(k -> g.lo[k] + (off[k] + I[k] - ng - T(0.5)) * g.h[k], Val(D))
+    LocalGeometry
+
+Everything a kernel needs to turn a local array index into physical coordinates.
+It is `isbits`, so it can be passed to GPU kernels (the decomposition itself may
+hold non-isbits objects such as an MPI communicator).
+"""
+struct LocalGeometry{D,T}
+    lo::NTuple{D,T}
+    h::NTuple{D,T}
+    offset::NTuple{D,Int}
+    ng::Int
 end
 
+geometry(d::AbstractDecomposition) =
+    LocalGeometry(global_grid(d).lo, global_grid(d).h, global_offset(d), ghost_width(d))
+
+"""
+    cell_center(g, I)
+
+Physical coordinates of the centre of local cell `I` (works for ghost cells too,
+which simply lie outside the local block). `g` is a `LocalGeometry` or a decomposition.
+"""
+@inline function cell_center(g::LocalGeometry{D,T}, I::CartesianIndex{D}) where {D,T}
+    return ntuple(k -> g.lo[k] + (g.offset[k] + I[k] - g.ng - T(0.5)) * g.h[k], Val(D))
+end
+
+@inline cell_center(d::AbstractDecomposition, I::CartesianIndex) = cell_center(geometry(d), I)
+
 "Centre of face (`dim`, `side`) of local cell `I`."
-@inline function face_center(d::AbstractDecomposition{D}, I::CartesianIndex{D},
-                             dim::Integer, side::Integer) where {D}
-    x = cell_center(d, I)
-    g = global_grid(d)
+@inline function face_center(g::LocalGeometry{D,T}, I::CartesianIndex{D}, dim::Integer,
+                             side::Integer) where {D,T}
+    x = cell_center(g, I)
     s = side == 1 ? -1 : 1
     return ntuple(k -> k == dim ? x[k] + s * g.h[k] / 2 : x[k], Val(D))
 end
+
+@inline face_center(d::AbstractDecomposition, I::CartesianIndex, dim::Integer, side::Integer) =
+    face_center(geometry(d), I, dim, side)

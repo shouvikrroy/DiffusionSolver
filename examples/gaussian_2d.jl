@@ -3,7 +3,10 @@
 using DiffusionSolver
 using Printf
 
-κ, s0², tf, N = 0.1, 0.05, 0.5, 128
+# `const`: these are read inside the boundary-condition function, which runs in a
+# device kernel. Kernels cannot read non-constant globals (true on GPUs and on the
+# KernelAbstractions CPU backend alike).
+const κ, s0², tf, N = 0.1, 0.05, 0.5, 128
 exact(t) = x -> (s0² / (s0² + 2κ * t)) * exp(-sum(abs2, x) / (2 * (s0² + 2κ * t)))
 
 grid = CartesianGrid((N, N), (-1, -1), (1, 1))
