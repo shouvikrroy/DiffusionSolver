@@ -127,3 +127,93 @@ function _reduce2_serial(f::F, R, ::Type{T}, args) where {F,T}
     end
     return (a, b)
 end
+
+# ----------------------------------------------------------------------------
+# Reductions that stay on the device
+# ----------------------------------------------------------------------------
+#
+# `reduce2_into!` writes the two sums into slots of a small device array `sc` and then
+# runs `post(sc)` on the device (one thread), e.g. to form α = r·z / p·Ap. Nothing is
+# copied to the host, so the CPU can keep queueing kernels and the GPU never idles
+# waiting for a round-trip. Used by the CG solver; see linear_solvers.jl.
+
+"No-op post-processing step for `reduce2_into!`."
+struct NoPost end
+@inline (::NoPost)(sc) = nothing
+
+@kernel function finalize2_kernel!(sc::AbstractArray{T}, @Const(partials), ngroups, ia, ib, post) where {T}
+    li = @index(Local, Linear)
+    s1 = @localmem T (WORKGROUP,)
+    s2 = @localmem T (WORKGROUP,)
+    a = zero(T)
+    b = zero(T)
+    j = li
+    while j <= ngroups
+        @inbounds a += partials[1, j]
+        @inbounds b += partials[2, j]
+        j += WORKGROUP
+    end
+    @inbounds s1[li] = a
+    @inbounds s2[li] = b
+    @synchronize
+    stride = WORKGROUP ÷ 2
+    while stride > 0
+        if li <= stride
+            @inbounds s1[li] += s1[li+stride]
+            @inbounds s2[li] += s2[li+stride]
+        end
+        @synchronize
+        stride ÷= 2
+    end
+    if li == 1
+        @inbounds sc[ia] = s1[1]
+        @inbounds sc[ib] = s2[1]
+        post(sc)
+    end
+end
+
+"Preallocated partial-sum buffer for `reduce2_into!` on this decomposition."
+reduction_buffer(d::AbstractDecomposition, ::Type{T}=eltype(d)) where {T} =
+    KernelAbstractions.zeros(compute_backend(d), T, 2,
+                             reduction_groups(compute_backend(d), prod(local_size(d))))
+
+"""
+    reduce2_into!(sc, ia, ib, post, f, d, partials, args...)
+
+Global sums of `f(I, args...)` over owned cells, stored as `sc[ia]`, `sc[ib]`, followed by
+`post(sc)`. On a single process everything stays on the device. With several processes
+the local sums must be combined across ranks, which needs the host (or CUDA-aware MPI).
+"""
+function reduce2_into!(sc, ia, ib, post::P, f::F, d::AbstractDecomposition, partials, args...) where {P,F}
+    if nranks(d) > 1
+        a, b = interior_reduce2(f, d, args...)
+        h = Array(sc)
+        h[ia] = a
+        h[ib] = b
+        post(h)
+        copyto!(sc, h)
+        return sc
+    end
+    return _reduce2_into!(compute_backend(d), sc, ia, ib, post, f, d, partials, args...)
+end
+
+function _reduce2_into!(backend::KernelAbstractions.Backend, sc, ia, ib, post::P, f::F, d,
+                        partials, args...) where {P,F}
+    cells = CartesianIndices(local_size(d))
+    n = length(cells)
+    ngroups = size(partials, 2)
+    reduce2_kernel!(backend, WORKGROUP)(partials, f, args, cells, interior_offset(d), n;
+                                        ndrange=ngroups * WORKGROUP)
+    finalize2_kernel!(backend, WORKGROUP)(sc, partials, ngroups, ia, ib, post; ndrange=WORKGROUP)
+    return sc
+end
+
+# CPU: `sc` is an ordinary array, so the post step simply runs on the host
+function _reduce2_into!(::KernelAbstractions.CPU, sc::AbstractArray{T}, ia, ib, post::P, f::F, d,
+                        partials, args...) where {T,P,F}
+    a, b = local_reduce2(KernelAbstractions.CPU(), f, d, T, args...)
+    sc[ia] = a
+    sc[ib] = b
+    post(sc)
+    return sc
+end

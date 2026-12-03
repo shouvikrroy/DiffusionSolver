@@ -9,8 +9,9 @@
 #   diffusion_kernel        operator application (stencil)
 #   bc_face_kernel          ghost-layer fills (6 per operator application in 3D)
 #   reduce2_kernel          fused reductions: p·Ap and the CG update with r·r, r·M⁻¹r
+#   finalize2_kernel        sums reduction partials on the device and forms α or β
 #   cg_direction_kernel     p = M⁻¹r + βp
-#   partial-sum / copy      summing reduction partials and returning them to the host
+#   [copy device to ...]    host reads of the CG scalars (once per `check_every` iterations)
 
 using DiffusionSolver
 import CUDA

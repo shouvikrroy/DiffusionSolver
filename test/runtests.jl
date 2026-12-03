@@ -274,6 +274,38 @@ end
     @test stats.converged
     @test stats.iterations == iters
     @test host_interior(x) ≈ xr rtol = 1e-10
+
+    # periodic convergence checks (the GPU default): same reported iteration count,
+    # a few extra iterations performed, solution at least as accurate
+    for k in (3, 7, 10)
+        xk = Field(:xk, dc)
+        sk = CG(rtol=1e-12, check_every=k)
+        st = DiffusionSolver.solve!(xk, A, b, sk, DiffusionSolver.workspace(sk, xk))
+        @test st.converged
+        @test st.iterations == iters
+        @test st.iterations <= st.performed < st.iterations + k
+        @test host_interior(xk) ≈ xr rtol = 1e-10
+    end
+end
+
+@testset "device-resident reductions (GPU code path on CPU)" begin
+    KA = DiffusionSolver.KernelAbstractions
+    for (D, N) in ((2, 37), (3, 13))
+        dc = SerialDecomposition(unit_grid(D, N))
+        a = set!(Field(:a, dc), x -> sin(3x[1]) + x[D]^2)
+        b = set!(Field(:b, dc), x -> cos(x[1] * x[D]))
+        A = host_interior(a); B = host_interior(b)
+        sc = zeros(Float64, DiffusionSolver.SC_NFIXED + 2)
+        sc[DiffusionSolver.SC_RZ] = 3.0
+        partials = DiffusionSolver.reduction_buffer(dc)
+        args = (sc, DiffusionSolver.SC_PAP, DiffusionSolver.SC_SCRATCH, DiffusionSolver.AlphaPost(),
+                DiffusionSolver._dot_cell, dc, partials, a.data, b.data)
+        # force the kernel path (grid-stride reduction + on-device finalize + post step)
+        invoke(DiffusionSolver._reduce2_into!, Tuple{KA.Backend,map(typeof, args)...},
+               compute_backend(dc), args...)
+        @test sc[DiffusionSolver.SC_PAP] ≈ sum(A .* B) rtol = 1e-13
+        @test sc[DiffusionSolver.SC_ALPHA] ≈ 3.0 / sum(A .* B) rtol = 1e-13
+    end
 end
 
 @testset "single precision" begin

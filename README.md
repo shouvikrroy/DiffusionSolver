@@ -119,6 +119,17 @@ Stencil solvers are memory-bound, so time ≈ bytes moved. Two changes target th
 - **Reductions.** GPUs use a grid-stride loop followed by a shared-memory tree. On CPU the
   same kernel is slow, because barriers between emulated work-items are expensive, so CPU
   reductions use a threaded Julia loop instead.
+- **No host round-trips in CG.** A per-kernel profile on an RTX 3070
+  (`benchmark/profile_cg.jl`) showed every kernel within about 5% of its bandwidth limit
+  at best, but the GPU idle 16% of the time. Each iteration copied two dot products to the
+  CPU to form α and β, which stalled the GPU. Now:
+  - the dot products, α and β stay in a small device array, and the reduction kernels form
+    α and β on the GPU;
+  - the host checks convergence only every `check_every` iterations (default 10 on GPUs,
+    1 on CPU);
+  - every iteration's residual is recorded on the device, so the reported iteration count
+    is unchanged (`SolveStats.iterations`), while `SolveStats.performed` counts the few
+    extra iterations actually run.
 
 `benchmark/bench_kernels.jl D N [cpu|cuda] [f64|f32]` reports time and effective
 throughput T_eff for the operator and for one CG iteration.
