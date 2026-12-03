@@ -7,7 +7,10 @@
 #   julia --project=@gpu benchmark/bench_kernels.jl 3 256 cuda
 #
 # Reports time per operator application and per CG iteration, and the effective
-# memory throughput T_eff = (bytes the implementation must move) / time.
+# memory throughput T_eff = (bytes the implementation must move) / time. Both the best
+# and the median of repeated runs are shown: the best run shows what the code can do,
+# the gap to the median shows interference (on a desktop GPU: the display, clock
+# changes). Report medians, and quote best times only alongside them.
 # Compare T_eff with the measured copy bandwidth of the device (bandwidth.jl).
 
 using DiffusionSolver
@@ -39,18 +42,20 @@ set!(v, x -> sin(π * x[1]) * sin(π * x[2]))
 ncell = prod(grid.N)
 bytes_per_array = ncell * sizeof(T)
 
+"Run f repeatedly; return (minimum, median) wall time in seconds."
 function timeit(f, nrep)
     f(); sync()                               # warm-up / compile
-    best = Inf
+    ts = Float64[]
     for _ in 1:nrep
         t0 = time_ns(); f(); sync()
-        best = min(best, (time_ns() - t0) / 1e9)
+        push!(ts, (time_ns() - t0) / 1e9)
     end
-    return best
+    sort!(ts)
+    return ts[1], ts[(nrep + 1) ÷ 2]
 end
 
 # 1) operator application J v = v - Δt L v  (minimum traffic: read v, write out)
-t_op = timeit(() -> DiffusionSolver.apply!(out, A, v), 20)
+t_op, t_op_med = timeit(() -> DiffusionSolver.apply!(out, A, v), 50)
 
 # 2) CG iterations with a fixed iteration count
 niter = 50
@@ -58,14 +63,15 @@ x = Field(:x, decomp); b = Field(:b, decomp)
 set!(b, x -> sin(π * x[1]) * sin(2π * x[2]))
 solver = CG(rtol=0.0, atol=0.0, maxiter=niter)
 ws = DiffusionSolver.workspace(solver, x)
-t_cg = timeit(() -> (fill!(x.data, 0); DiffusionSolver.solve!(x, A, b, solver, ws)), 5) / niter
+t_cg, t_cg_med = timeit(() -> (fill!(x.data, 0); DiffusionSolver.solve!(x, A, b, solver, ws)), 11) ./ niter
 
 # memory traffic model (array passes over the grid per call)
 passes_op = 2
 passes_cg = isdefined(DiffusionSolver, :CG_PASSES_PER_ITERATION) ? DiffusionSolver.CG_PASSES_PER_ITERATION : 24
 
 @printf("%dD  N=%d  (%d cells, %s, %s, threads=%d)\n", D, N, ncell, T, DEVICE, Threads.nthreads())
-@printf("  operator apply : %8.3f ms   T_eff = %7.2f GB/s   (%d array passes)\n",
-        1e3t_op, passes_op * bytes_per_array / t_op / 1e9, passes_op)
-@printf("  CG iteration   : %8.3f ms   T_eff = %7.2f GB/s   (%d array passes)   %.2f operator-equivalents\n",
-        1e3t_cg, passes_cg * bytes_per_array / t_cg / 1e9, passes_cg, t_cg / t_op)
+@printf("  operator apply : best %8.3f ms (T_eff %7.2f GB/s)   median %8.3f ms (T_eff %7.2f GB/s)   [%d passes]\n",
+        1e3t_op, passes_op * bytes_per_array / t_op / 1e9, 1e3t_op_med, passes_op * bytes_per_array / t_op_med / 1e9, passes_op)
+@printf("  CG iteration   : best %8.3f ms (T_eff %7.2f GB/s)   median %8.3f ms (T_eff %7.2f GB/s)   [%d passes]\n",
+        1e3t_cg, passes_cg * bytes_per_array / t_cg / 1e9, 1e3t_cg_med, passes_cg * bytes_per_array / t_cg_med / 1e9, passes_cg)
+@printf("  CG iteration = %.2f operator applications (best times)\n", t_cg / t_op)

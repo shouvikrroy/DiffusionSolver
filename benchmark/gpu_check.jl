@@ -7,7 +7,10 @@
 #
 # The same problems are solved on CPU and GPU; results must agree to round-off and
 # CG iteration counts must match (or differ by at most one, since reductions sum in a
-# different order).
+# different order). Both sides use the same `check_every`: with periodic convergence
+# checks the solver runs a few extra iterations, which slightly changes the state that
+# later solves start from, so different check intervals legitimately give different
+# iteration counts in later solves.
 
 using DiffusionSolver
 import CUDA   # `import`, not `using`: CUDA exports its own `CG`, which would clash with ours
@@ -16,7 +19,7 @@ using Printf
 CUDA.functional() || error("CUDA is not functional on this machine")
 println("GPU: ", CUDA.name(CUDA.device()))
 
-function solve_case(backend, D, N; T=Float64)
+function solve_case(backend, D, N; T=Float64, k=10)
     g = CartesianGrid(ntuple(_ -> N, D), ntuple(_ -> 0.0, D), ntuple(_ -> 1.0, D); T=T)
     dc = SerialDecomposition(g; backend=backend)
     u = Field(:u, dc)
@@ -27,9 +30,9 @@ function solve_case(backend, D, N; T=Float64)
     bc_v = uniform_bcs(D, Dirichlet(0.0))
     pu = FieldProblem(u, bc_u, (Diffusion(x -> 1 + x[1], dc), LinearReaction(0.5),
                                 Source((x, t) -> exp(-t) * x[1]));
-                      linsolver=CG(rtol=1e-10))
+                      linsolver=CG(rtol=1e-10, check_every=k))
     pv = FieldProblem(v, bc_v, (Diffusion(0.5), FieldCoupling((x, t, uu) -> 2uu, :u));
-                      linsolver=CG(rtol=1e-10))
+                      linsolver=CG(rtol=1e-10, check_every=k))
     mp = MultiPhysicsProblem(pu, pv; integrator=CrankNicolson(), coupling_iterations=2)
     run!(mp, 0.05, 0.01)
     return host_interior(u), host_interior(v), pu.last_stats.iterations, pv.last_stats.iterations
