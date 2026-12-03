@@ -1,0 +1,6 @@
+Manifest.toml
+examples/output/
+*.vtk
+*.vti
+*.pvti
+.DS_Store
