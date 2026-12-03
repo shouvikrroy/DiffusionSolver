@@ -120,6 +120,25 @@ end
     return acc
 end
 
+"Constant κ: κ Σ_d (v₊ + v₋ − 2v)/h_d²  (algebraically identical, ~20% fewer flops)."
+@inline function laplacian_cell(v::AbstractArray{T,D}, κ::Number, ih2, I) where {T,D}
+    acc = zero(T)
+    @inbounds v2 = 2 * v[I]
+    for d in 1:D
+        e = unit(Val(D), d)
+        @inbounds acc += (v[I+e] + v[I-e] - v2) * ih2[d]
+    end
+    return κ * acc
+end
+
+"""
+Scalars handed to kernels must match the field precision: a Float64 κ inside a Float32
+kernel silently promotes the whole stencil to Float64, which runs at 1/64 speed on
+consumer GPUs.
+"""
+@inline kernel_coefficient(κ::Number, ::Type{T}) where {T} = T(κ)
+@inline kernel_coefficient(κ::AbstractArray, ::Type{T}) where {T} = κ
+
 @kernel function diffusion_kernel!(out, @Const(v), κ, ih2, scale, c1, accumulate, offset)
     I = @index(Global, Cartesian) + offset
     @inbounds out[I] = _base(out, I, v, c1, accumulate) + scale * laplacian_cell(v, κ, ih2, I)
@@ -130,15 +149,15 @@ inv_h2(decomp::AbstractDecomposition{D}) where {D} =
 
 function rhs!(out::Field, term::Diffusion, u::Field, ctx::TermContext, t)
     T = eltype(out)
-    launch_interior!(diffusion_kernel!, ctx.decomp, out.data, u.data, term.κ, inv_h2(ctx.decomp),
-                     one(T), zero(T), true)
+    launch_interior!(diffusion_kernel!, ctx.decomp, out.data, u.data, kernel_coefficient(term.κ, T),
+                     inv_h2(ctx.decomp), one(T), zero(T), true)
     return out
 end
 
 function jvp!(out::Field, term::Diffusion, v::Field, ctx::TermContext, scale, c1, accumulate)
     T = eltype(out)
-    launch_interior!(diffusion_kernel!, ctx.decomp, out.data, v.data, term.κ, inv_h2(ctx.decomp),
-                     T(scale), T(c1), accumulate)
+    launch_interior!(diffusion_kernel!, ctx.decomp, out.data, v.data, kernel_coefficient(term.κ, T),
+                     inv_h2(ctx.decomp), T(scale), T(c1), accumulate)
     return out
 end
 
@@ -161,7 +180,7 @@ function add_diagonal!(diag::Field{D}, term::Diffusion, ctx::TermContext) where 
     # physical boundaries depend on the BC type (Dirichlet 2, Neumann 0)
     w = ntuple(dim -> ntuple(side -> is_physical_boundary(decomp, dim, side) ?
                                      T(diag_weight(ctx.bcs[dim, side])) : one(T), 2), Val(D))
-    launch_interior!(diffusion_diag_kernel!, decomp, diag.data, term.κ, inv_h2(decomp), w,
+    launch_interior!(diffusion_diag_kernel!, decomp, diag.data, kernel_coefficient(term.κ, T), inv_h2(decomp), w,
                      local_size(decomp), ghost_width(decomp))
     return diag
 end

@@ -104,6 +104,8 @@ context(fp::FieldProblem, mp::MultiPhysicsProblem) = TermContext(fp.u.decomp, fp
 Newton loop on R(w) = α w - β F(w, t) - b0 with J = α I - β F'.
 """
 function nonlinear_solve!(fp::FieldProblem, ctx::TermContext, α, β, t)
+    T = eltype(fp.u)
+    α, β = T(α), T(β)
     A = ImplicitOperator(fp.terms, ctx, α, β, fp.tmp)
     r0 = 0.0
     for it in 1:fp.nonlinear_maxiter
@@ -123,6 +125,8 @@ function nonlinear_solve!(fp::FieldProblem, ctx::TermContext, α, β, t)
 end
 
 function theta_update!(fp::FieldProblem, ctx::TermContext, θ, Δt, t_new)
+    T = eltype(fp.u)
+    θ, Δt = T(θ), T(Δt)
     if θ == 0
         @. fp.u.data = fp.un.data + Δt * fp.f_old.data
         return fp
