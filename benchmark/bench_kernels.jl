@@ -19,7 +19,7 @@ const DEVICE = length(ARGS) >= 3 ? ARGS[3] : "cpu"
 const T = length(ARGS) >= 4 ? (ARGS[4] == "f32" ? Float32 : Float64) : Float64
 
 # backend selection: load CUDA in its own top-level statement (world-age rules)
-DEVICE == "cuda" && @eval using CUDA
+DEVICE == "cuda" && @eval import CUDA   # not `using`: CUDA exports its own `CG`
 backend_kw = DEVICE == "cuda" ? (; backend=getfield(Main, :CUDA).CUDABackend()) :
              isdefined(DiffusionSolver, :default_backend) ? (; backend=DiffusionSolver.default_backend()) : (;)
 

@@ -28,8 +28,9 @@ Run the tests with `julia --project=. -e 'using Pkg; Pkg.test()'` and the exampl
 Pick the backend when building the decomposition; nothing else changes:
 
 ```julia
-using DiffusionSolver, CUDA
-decomp = SerialDecomposition(grid; backend=CUDABackend())
+using DiffusionSolver
+import CUDA          # `import`, not `using`: CUDA.jl exports its own `CG`, which clashes with ours
+decomp = SerialDecomposition(grid; backend=CUDA.CUDABackend())
 ```
 
 One-time setup and a CPU-vs-GPU correctness check plus benchmark (in WSL, repo root):

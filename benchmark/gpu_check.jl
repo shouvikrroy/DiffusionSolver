@@ -10,7 +10,7 @@
 # different order).
 
 using DiffusionSolver
-using CUDA
+import CUDA   # `import`, not `using`: CUDA exports its own `CG`, which would clash with ours
 using Printf
 
 CUDA.functional() || error("CUDA is not functional on this machine")
