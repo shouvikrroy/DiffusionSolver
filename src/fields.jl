@@ -73,7 +73,8 @@ dot_interior(a::Field, b::Field) = interior_reduce2(_dot_cell, a.decomp, a.data,
 norm_interior(a::Field) = sqrt(dot_interior(a, a))
 
 "Integral of the field over the global domain (sum of cell values times cell volume)."
-integrate(f::Field) =
+integrate(f::Field) = integrate(f.decomp, f)
+integrate(::AbstractDecomposition, f::Field) =
     interior_reduce2(_sum_cell, f.decomp, f.data)[1] * cell_volume(global_grid(f.decomp))
 
 "|a - b| / |a| over owned cells (used for coupling convergence)."
@@ -88,7 +89,9 @@ end
 Discrete L2 norm (volume weighted, approximates the continuous L2 norm) and max norm
 of `f - exact` at cell centres. Evaluated on the host (post-processing).
 """
-function error_norms(f::Field, exact::Function)
+error_norms(f::Field, exact::Function) = error_norms(f.decomp, f, exact)
+
+function error_norms(::AbstractDecomposition, f::Field, exact::Function)
     T = eltype(f)
     A = to_host(f)
     s2 = zero(T)

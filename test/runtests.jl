@@ -334,4 +334,6 @@ end
     @test length(lines) == 10 + 16
 end
 
+include("q1_tests.jl")
+
 end

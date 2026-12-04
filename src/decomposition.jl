@@ -142,19 +142,29 @@ struct LocalGeometry{D,T}
     h::NTuple{D,T}
     offset::NTuple{D,Int}
     ng::Int
+    shift::T     # 1/2 for cell-centred unknowns (finite volume), 1 for nodes (Q1 finite elements)
 end
 
-geometry(d::AbstractDecomposition) =
-    LocalGeometry(global_grid(d).lo, global_grid(d).h, global_offset(d), ghost_width(d))
+"""
+Position of an unknown relative to its index: cell centres (1/2) for finite volume.
+Nodal discretisations (Q1Space) override this with 1.
+"""
+dof_shift(::AbstractDecomposition) = 0.5
+
+function geometry(d::AbstractDecomposition)
+    g = global_grid(d)
+    return LocalGeometry(g.lo, g.h, global_offset(d), ghost_width(d), eltype(g)(dof_shift(d)))
+end
 
 """
     cell_center(g, I)
 
-Physical coordinates of the centre of local cell `I` (works for ghost cells too,
-which simply lie outside the local block). `g` is a `LocalGeometry` or a decomposition.
+Physical coordinates of the unknown stored at local index `I`: the centre of cell `I`
+for finite volume, the node position for Q1 finite elements. Works for ghost entries
+too, which simply lie outside the local block. `g` is a `LocalGeometry` or a decomposition.
 """
 @inline function cell_center(g::LocalGeometry{D,T}, I::CartesianIndex{D}) where {D,T}
-    return ntuple(k -> g.lo[k] + (g.offset[k] + I[k] - g.ng - T(0.5)) * g.h[k], Val(D))
+    return ntuple(k -> g.lo[k] + (g.offset[k] + I[k] - g.ng - g.shift) * g.h[k], Val(D))
 end
 
 @inline cell_center(d::AbstractDecomposition, I::CartesianIndex) = cell_center(geometry(d), I)

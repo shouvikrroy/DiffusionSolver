@@ -16,6 +16,7 @@ Layers (each one swappable without touching the others):
     linear_solvers.jl       matrix-free preconditioned CG
     time_integration.jl     theta method in residual (Newton-ready) form
     problem.jl              single-field problems + partitioned multiphysics driver
+    q1.jl                   Q1 Galerkin finite elements (Q1Space), sharing everything above
     io.jl                   VTK output
 """
 module DiffusionSolver
@@ -34,11 +35,12 @@ include("operators.jl")
 include("linear_solvers.jl")
 include("time_integration.jl")
 include("problem.jl")
+include("q1.jl")
 include("io.jl")
 
 # geometry and parallel layout
 export CartesianGrid, cell_volume, ncells
-export AbstractDecomposition, SerialDecomposition
+export AbstractDecomposition, SerialDecomposition, Q1Space
 export global_grid, ghost_width, local_size, global_offset, is_physical_boundary,
        exchange_halo!, global_sum, global_max, rank, nranks, is_root, compute_backend,
        default_backend, synchronize_backend, interior_indices, cell_center

@@ -101,7 +101,7 @@ field(mp::MultiPhysicsProblem, name::Symbol) = mp.fields[name]::Field
 context(fp::FieldProblem, mp::MultiPhysicsProblem) = TermContext(fp.u.decomp, fp.bcs, mp.fields)
 
 """
-Newton loop on R(w) = α w - β F(w, t) - b0 with J = α I - β F'.
+Newton loop on R(w) = α M w - β F(w, t) - b0 with J = α M - β F'  (M = I for finite volume).
 """
 function nonlinear_solve!(fp::FieldProblem, ctx::TermContext, α, β, t)
     T = eltype(fp.u)
@@ -110,7 +110,9 @@ function nonlinear_solve!(fp::FieldProblem, ctx::TermContext, α, β, t)
     r0 = 0.0
     for it in 1:fp.nonlinear_maxiter
         evaluate_rhs!(fp.f_new, fp.u, fp.terms, ctx, t)
-        @. fp.res.data = -(α * fp.u.data - β * fp.f_new.data - fp.b0.data)
+        apply_mass!(fp.tmp, fp.u, α, ctx)                      # α M w
+        @. fp.res.data = -(fp.tmp.data - β * fp.f_new.data - fp.b0.data)
+        constrain_residual!(fp.res, ctx)
         rn = norm_interior(fp.res)
         it == 1 && (r0 = rn)
         it > 1 && rn <= fp.nonlinear_rtol * r0 && break
@@ -127,15 +129,13 @@ end
 function theta_update!(fp::FieldProblem, ctx::TermContext, θ, Δt, t_new)
     T = eltype(fp.u)
     θ, Δt = T(θ), T(Δt)
-    if θ == 0
+    if θ == 0 && identity_mass(ctx.decomp)     # explicit: no linear solve when M = I
         @. fp.u.data = fp.un.data + Δt * fp.f_old.data
         return fp
     end
-    if θ < 1
-        @. fp.b0.data = fp.un.data + (1 - θ) * Δt * fp.f_old.data
-    else
-        copyto!(fp.b0, fp.un)
-    end
+    # b0 = M uⁿ + (1−θ)Δt F(uⁿ); with a mass matrix even θ = 0 needs a (well-conditioned) solve
+    apply_mass!(fp.b0, fp.un, one(θ), ctx)
+    θ < 1 && (@. fp.b0.data += (1 - θ) * Δt * fp.f_old.data)
     return nonlinear_solve!(fp, ctx, one(θ), θ * Δt, t_new)
 end
 

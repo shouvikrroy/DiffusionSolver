@@ -105,7 +105,12 @@ end
 `homogeneous=true` imposes the BCs with zero data. This is what the *linearised*
 operator (used inside the linear solver) needs.
 """
-function fill_ghosts!(f::Field{D}, bcs::BoundaryConditions{D}, t; homogeneous::Bool=false) where {D}
+fill_ghosts!(f::Field{D}, bcs::BoundaryConditions{D}, t; homogeneous::Bool=false) where {D} =
+    fill_ghosts!(f.decomp, f, bcs, t, homogeneous)
+
+# finite volume (any cell-centred decomposition)
+function fill_ghosts!(::AbstractDecomposition, f::Field{D}, bcs::BoundaryConditions{D}, t,
+                      homogeneous::Bool) where {D}
     exchange_halo!(f.decomp, f.data)
     # never hand `nothing` to a device kernel: even an unreachable g(x, nothing) must compile
     tk = (homogeneous || t === nothing) ? zero(eltype(f)) : t

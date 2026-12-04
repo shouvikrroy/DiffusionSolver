@@ -1,11 +1,11 @@
 # DiffusionSolver.jl
 
 A modular, dimension-generic (2D/3D) diffusion solver in Julia, built to be compared against
-an existing lab solver. The current version is cell-centred finite volume on a Cartesian grid,
+an existing lab solver. Two discretisations share one solver stack: cell-centred finite
+volume and Q1 Galerkin finite elements, both on a structured Cartesian mesh, both
 matrix-free, with θ-method time integration and partitioned multiphysics coupling. Every cell
 loop is a [KernelAbstractions.jl](https://github.com/JuliaGPU/KernelAbstractions.jl) kernel,
-so the same code runs on CPU and on GPUs (CUDA, AMD, ...). A finite element version is
-planned as a second discretisation behind the same interfaces.
+so the same code runs on CPU and on GPUs (CUDA, AMD, ...). 
 
 ```julia
 using DiffusionSolver
@@ -22,6 +22,64 @@ write_vtk("u.vtk", u)
 
 Run the tests with `julia --project=. -e 'using Pkg; Pkg.test()'` and the example with
 `julia --project=. examples/gaussian_2d.jl`.
+
+## Finite elements (Q1 Galerkin)
+
+Swap the decomposition for a `Q1Space`; terms, boundary conditions, integrators and
+solvers are unchanged:
+
+```julia
+space = Q1Space(grid; mass=:consistent)       # or mass=:lumped
+u     = Field(:u, space)                      # unknowns at the (N+1)^D nodes
+prob  = FieldProblem(u, bcs, (Diffusion(x -> 1 + x[1], space), Source(1.0)))
+```
+
+- **Weak form:** M du/dt = −K u + ∫ f φ + ∮_Neumann κ g φ, with
+  - M_ij = ∫ φ_i φ_j (mass matrix)
+  - K_ij = ∫ κ ∇φ_i·∇φ_j (stiffness matrix)
+  
+  The θ-method solves J δ = −R with J = αM + βK, using the same CG solver as the FV code.
+- **Boundary conditions:**
+  - Dirichlet is *essential*: nodal values are set directly, and those rows of J are identity.
+  - Neumann is *natural*: it appears as a boundary integral in F.
+  - There are no ghost cells.
+- **Mass matrix:** `:consistent` (exact M) or `:lumped` (row sums, diagonal). Lumped is
+  cheaper and makes forward Euler fully explicit.
+- **Loads:** f is interpolated at the nodes and integrated with the space's mass matrix.
+- **Matrix-free, node-centric:**
+  - Each work-item computes one node's row by gathering from the 2^D elements around it.
+    That avoids the race condition of element loops, where elements share nodes.
+  - Interior nodes with constant κ use the pre-assembled 3^D-point stencil (9 points in
+    2D, 27 in 3D).
+  - Boundary nodes and element-wise κ use the general element gather.
+
+**The mesh is implicit.** Elements are the grid cells and nodes are their corners, so the
+nodes of element E are simply E + {0,1}^D. No connectivity table or mesh file is
+stored, and kernels need no mesh arrays. Unstructured meshes (e.g. from Gmsh) would add
+explicit node coordinates, element-to-node connectivity, boundary tags, per-element
+Jacobians, and graph colouring or atomics for GPU assembly. That's a larger step, worth
+taking only if the lab's geometry needs it.
+
+**Accuracy vs FV on the same grid** (2D MMS, L2 error):
+
+| N | FV | Q1 |
+|---|---|---|
+| 32 | 4.018e-4 | 4.014e-4 |
+| 64 | 1.004e-4 | 1.004e-4 |
+| 128 | 2.510e-5 | 2.510e-5 |
+
+Both are second order. The accuracy gain comes with higher order (Q2: third order); see
+the study in the project notes.
+
+**Cost vs FV on CPU** (Float64, 2 cores, about 260k unknowns):
+
+| Case | Operator, Q1/FV | CG iteration, Q1/FV |
+|---|---|---|
+| 2D | 4.0× | 1.5× |
+| 3D | 7.4× | 2.1× |
+
+That's the extra arithmetic of a 9/27-point stencil with mass and stiffness, against
+FV's 5/7-point stencil.
 
 ## Running on a GPU
 
@@ -61,7 +119,8 @@ on the host and have no restriction.)
 | `linear_solvers.jl` | fused Jacobi-preconditioned CG | through `interior_reduce2` only |
 | `time_integration.jl` | θ-method (forward Euler / CN / backward Euler) | no |
 | `problem.jl` | `FieldProblem`, `MultiPhysicsProblem` (partitioned) | no |
-| `io.jl` | legacy VTK output (serial) | yes (needs a parallel writer later) |
+| `q1.jl` | Q1 Galerkin FE: `Q1Space`, element matrices, node-centric gather, essential/natural BCs | MPI: halo of ghost nodes and element data |
+| `io.jl` | legacy VTK output (serial; cell data for FV, point data for Q1) | yes (needs a parallel writer later) |
 
 **Physics = a tuple of terms.** `du/dt = Σ terms`. A term implements `rhs!` (its contribution),
 `jvp!` (its linearised action, if it is implicit), `add_diagonal!` (for Jacobi), and
@@ -105,6 +164,11 @@ In the FE version, this is where SUPG gets attached.
 | Fused CG vs textbook PCG | identical iterations | same iterations, solution to 1e-10 |
 | Device reductions (incl. GPU kernel path on CPU) | exact sums | pass |
 | Single precision (Float32) MMS | 2 | 2.00 |
+| Q1 operator vs independently assembled sparse M, K | exact | agree to 1e-12 |
+| Q1 steady MMS: 2D, 3D, element-wise κ, natural Neumann, reaction | 2 | 2.00 |
+| Q1 Gaussian, CN, consistent / lumped mass | 2 | 2.00 / 2.00 |
+| Q1 temporal order BE / CN | 1 / 2 | pass |
+| Q1 conservation (zero flux), coupling, forward Euler with lumped mass | – | pass |
 
 ## Performance work (steps 1–2: GPU port and CG fusion)
 

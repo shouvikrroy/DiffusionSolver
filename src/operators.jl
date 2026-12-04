@@ -2,7 +2,8 @@
 Matrix-free operators built from a tuple of terms.
 
   evaluate_rhs!       F(u, t)          full right-hand side (BC data at time t)
-  ImplicitOperator    J v = α v - β L(v),  L = linearisation of the implicit terms
+  ImplicitOperator    J v = α M v - β L(v),  L = linearisation of the implicit terms,
+                      M = mass matrix (identity for finite volume, see the hooks below)
 
 The implicit operator covers both use cases:
   θ-method step : α = 1, β = θΔt     ->  J = I - θΔt L
@@ -15,6 +16,29 @@ v once and writes out once); further implicit terms accumulate into out. For the
 common single-term case (diffusion only) applying J costs exactly one read of v and
 one write of out, plus the thin ghost-layer fill.
 =#
+
+# ---------------------------------------------------------------------------
+# Hooks a discretisation can override (defaults: finite volume, identity mass)
+# ---------------------------------------------------------------------------
+# Finite elements give M du/dt = F(u) with a mass matrix M; finite volume has M = I.
+
+"Is the mass matrix the identity? (allows the explicit forward-Euler shortcut)"
+identity_mass(::AbstractDecomposition) = true
+
+"out = α M v on owned entries"
+function apply_mass!(out::Field, v::Field, α, ctx::TermContext)
+    interior(out) .= α .* interior(v)
+    return out
+end
+
+"Zero residual entries that are fixed by constraints (Dirichlet nodes in FE). FV: none."
+constrain_residual!(res::Field, ctx::TermContext) = res
+
+"Turn diag(L) (stored in dg) into diag(J) = α diag(M) − β diag(L)."
+function finish_diagonal!(dg::Field, α, β, ctx::TermContext)
+    interior(dg) .= α .- β .* interior(dg)
+    return dg
+end
 
 function evaluate_rhs!(out::Field, u::Field, terms::Tuple, ctx::TermContext, t)
     fill_ghosts!(u, ctx.bcs, t)
@@ -46,7 +70,7 @@ function apply!(out::Field, A::ImplicitOperator, v::Field)
         jvp!(out, term, v, A.ctx, -A.β, first ? A.α : zero(A.α), !first)
         first = false
     end
-    first && (interior(out) .= A.α .* interior(v))   # no implicit terms: J = α I
+    first && apply_mass!(out, v, A.α, A.ctx)          # no implicit terms: J = α M
     return out
 end
 
@@ -56,7 +80,5 @@ function diagonal!(dg::Field, A::ImplicitOperator)
     for term in A.terms
         is_implicit(term) && add_diagonal!(dg, term, A.ctx)
     end
-    α, β = A.α, A.β
-    interior(dg) .= α .- β .* interior(dg)
-    return dg
+    return finish_diagonal!(dg, A.α, A.β, A.ctx)
 end
