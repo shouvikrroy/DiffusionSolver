@@ -16,7 +16,7 @@ verification table and roadmap.
   may load mismatched libraries.
 
 ## Commands
-- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (210 tests)
+- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (370 tests)
 - CPU vs GPU check + throughput: `julia --project=@gpu benchmark/gpu_check.jl`
 - Throughput sweep to CSV: `julia --project=@gpu benchmark/sweep.jl cuda results/<name>.csv 3`
 - Per-kernel GPU profile of CG: `julia --project=@gpu benchmark/profile_cg.jl [D N f64]`

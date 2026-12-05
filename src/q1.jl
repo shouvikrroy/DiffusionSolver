@@ -116,10 +116,28 @@ function q1_reference(h::NTuple{D,T}) where {D,T}
     return Tuple(vec(Ke)), Tuple(vec(Me))     # both symmetric, so storage order is immaterial
 end
 
-"Everything the Q1 kernels need, as an isbits bundle."
-struct Q1Data{D,T,NK,NS}
-    Ke::NTuple{NK,T}
-    Me::NTuple{NK,T}
+"""
+    q1_entries(a, b, h) -> (Ke[a,b], Me[a,b])
+
+Element stiffness (unit κ) and mass entries for corners a, b (bit-encoded), computed from
+the 1D matrices instead of looked up in a table:
+    Me[a,b] = Π_d m_d,   m_d = h_d (2 if a_d == b_d else 1) / 6
+    Ke[a,b] = Σ_d s_d Π_{e≠d} m_e = Σ_d s_d Me[a,b] / m_d,   s_d = (±1) / h_d
+On GPUs, indexing a tuple with a run-time index forces every thread to copy the whole
+tuple into slow local memory; for the 3D 8×8 tables that made the Q1 operator ~100×
+slower than it should be. A few multiplications are far cheaper.
+"""
+@inline function q1_entries(a::Int, b::Int, h::NTuple{D,T}) where {D,T}
+    m = ntuple(d -> h[d] * ((((a >> (d - 1)) & 1) == ((b >> (d - 1)) & 1)) ? T(2) : one(T)) / 6, Val(D))
+    M = prod(m)
+    K = sum(ntuple(d -> ((((a >> (d - 1)) & 1) == ((b >> (d - 1)) & 1)) ? one(T) : -one(T)) / h[d] * (M / m[d]),
+                   Val(D)))
+    return K, M
+end
+
+"Everything the Q1 kernels need, as an isbits bundle (small: no 4^D tables)."
+struct Q1Data{D,T,NS}
+    h::NTuple{D,T}      # element size; element-matrix entries are computed from it (q1_entries)
     SK::NTuple{NS,T}    # assembled 3^D-point stencil of K (unit κ) at an interior node
     SM::NTuple{NS,T}    # assembled 3^D-point stencil of the consistent M at an interior node
     offs::NTuple{NS,CartesianIndex{D}}   # neighbour offsets {−1,0,1}^D, same order as SK/SM
@@ -149,7 +167,7 @@ end
 
 function q1_data(d::Q1Space{D,T}) where {D,T}
     Ke, Me = q1_reference(d.grid.h)
-    return Q1Data(Ke, Me, q1_stencil(Ke, Val(D)), q1_stencil(Me, Val(D)), q1_offsets(Val(D)), Ke[1], Me[1],
+    return Q1Data(d.grid.h, q1_stencil(Ke, Val(D)), q1_stencil(Me, Val(D)), q1_offsets(Val(D)), Ke[1], Me[1],
                   prod(d.grid.h) / (1 << D), d.grid.N, 1, d.lumped)
 end
 
@@ -158,7 +176,7 @@ q1_offsets(::Val{D}) where {D} =
     Tuple(CartesianIndex(Tuple(c) .- 2) for c in vec(collect(CartesianIndices(ntuple(_ -> 3, D)))))
 
 "Σ_o SK_o v[I+o] and Σ_o SM_o v[I+o], unrolled at compile time (3^D terms)."
-@inline function q1_stencil_apply(v::AbstractArray{T,D}, I, q::Q1Data{D,T,NK,NS}) where {T,D,NK,NS}
+@inline function q1_stencil_apply(v::AbstractArray{T,D}, I, q::Q1Data{D,T,NS}) where {T,D,NS}
     vals = ntuple(j -> @inbounds(v[I+q.offs[j]]), Val(NS))
     accK = sum(ntuple(j -> q.SK[j] * vals[j], Val(NS)))
     accM = sum(ntuple(j -> q.SM[j] * vals[j], Val(NS)))
@@ -291,10 +309,10 @@ end
                 for b in 0:NC-1
                     J = CartesianIndex(ntuple(d -> I[d] - ((a >> (d - 1)) & 1) + ((b >> (d - 1)) & 1), Val(D)))
                     @inbounds vb = v[J]
-                    idx = a * NC + b + 1
-                    accK += κE * q.Ke[idx] * vb
+                    Kab, Mab = q1_entries(a, b, q.h)
+                    accK += κE * Kab * vb
                     if !q.lumped
-                        accM += q.Me[idx] * vb
+                        accM += Mab * vb
                     end
                 end
             end
@@ -383,7 +401,7 @@ end
             a = (NC - 1) - s
             for b in 0:NC-1
                 J = CartesianIndex(ntuple(d -> I[d] - ((a >> (d - 1)) & 1) + ((b >> (d - 1)) & 1), Val(D)))
-                acc += q.Me[a*NC+b+1] * T(g(J))
+                acc += q1_entries(a, b, q.h)[2] * T(g(J))
             end
         end
     end

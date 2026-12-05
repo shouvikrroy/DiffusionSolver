@@ -95,6 +95,19 @@ end
     end
 end
 
+@testset "Q1 arithmetic element entries match the reference tables" begin
+    for D in (2, 3)
+        h = D == 2 ? (0.3, 0.7) : (0.3, 0.7, 0.45)
+        Ke, Me = DiffusionSolver.q1_reference(h)
+        NC = 1 << D
+        for a in 0:NC-1, b in 0:NC-1
+            K, M = DiffusionSolver.q1_entries(a, b, h)
+            @test K ≈ Ke[a*NC+b+1] rtol = 1e-14
+            @test M ≈ Me[a*NC+b+1] rtol = 1e-14
+        end
+    end
+end
+
 @testset "Q1 GPU stencil kernel path (forced on CPU) matches CPU loop" begin
     for (D, N) in ((2, 9), (3, 6)), lumped in (false, true)
         sp = Q1Space(unit_grid(D, N); mass=lumped ? :lumped : :consistent)
