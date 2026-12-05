@@ -1,0 +1,205 @@
+     Testing DiffusionSolver
+      Status `/tmp/jl_6iahET/Project.toml`
+  [03b301b1] DiffusionSolver v0.2.0 `~/projects/DiffusionSolver`
+  [63c18a36] KernelAbstractions v0.10.9
+  [37e2e46d] LinearAlgebra v1.13.0
+  [de0858da] Printf v1.11.0
+  [9a3f8284] Random v1.11.0
+  [2f01184e] SparseArrays v1.13.0
+  [8dfed614] Test v1.11.0
+      Status `/tmp/jl_6iahET/Manifest.toml`
+  [79e6a3ab] Adapt v4.8.1
+  [a9b6321e] Atomix v1.7.0
+⌅ [fa961155] CEnum v0.5.0
+  [9db33cc3] CompilerCaching v0.6.1
+  [03b301b1] DiffusionSolver v0.2.0 `~/projects/DiffusionSolver`
+  [e2ba6199] ExprTools v0.1.11
+  [61eb1bfa] GPUCompiler v2.26.0
+  [096a3bc2] GPUToolbox v3.8.0
+  [076d061b] HashArrayMappedTries v0.2.0
+  [692b3bcd] JLLWrappers v1.8.0
+  [63c18a36] KernelAbstractions v0.10.9
+  [4ee993da] KernelInterface v0.4.7
+  [929cbde3] LLVM v10.8.2
+  [11f193de] LMDB v3.0.1
+  [21706172] LazyJLLWrappers v1.2.7
+  [1914dd2f] MacroTools v0.5.17
+  [aea7be01] PrecompileTools v1.4.0
+  [21216c6a] Preferences v1.6.1
+  [74087812] Random123 v1.7.1
+  [e6cf234a] RandomNumbers v1.6.0
+  [71d1d633] SPIRVIntrinsics v1.6.2
+  [7e506255] ScopedValues v1.6.2
+  [6c6a2e73] Scratch v1.3.0
+  [1e83bf80] StaticArraysCore v1.4.5
+  [100744f9] ThreadTeams v2.0.0
+  [e689c965] Tracy v0.1.6
+  [013be700] UnsafeAtomics v0.4.0
+  [e33a78d0] Hwloc_jll v2.16.0+0
+  [dad2f222] LLVMExtra_jll v0.0.61+0
+  [1d63c593] LLVMOpenMP_jll v23.1.1+0
+  [6206cf0b] LMDB_jll v1.0.3+0
+  [ad6e5548] LibTracyClient_jll v0.13.1+0
+  [94ce4f54] Libiconv_jll v1.18.1
+  [63e82ce6] SLEEF_jll v3.9.0+2
+  [4376b9bf] SPIRV_LLVM_Backend_jll v23.1.4+7
+⌅ [6ac6d60f] SPIRV_Tools_jll v2025.4.0+0
+  [02c8fc9c] XML2_jll v2.15.6
+  [a65dc6b1] Xorg_libpciaccess_jll v0.19.0+0
+  [54f56a70] pocl_standalone_jll v7.2.3+9
+  [8b5cbfcf] tree_sitter_gcn_jll v0.1.0+0
+  [44208993] tree_sitter_llvm_jll v1.1.0+0
+  [71e3f6e6] tree_sitter_ptx_jll v0.1.0+0
+  [f0e86581] tree_sitter_spirv_jll v0.1.0+0
+  [0dad84c5] ArgTools v1.1.2
+  [56f22d72] Artifacts v1.11.0
+  [2a0f44e3] Base64 v1.11.0
+  [ade2ca70] Dates v1.11.0
+  [f43a241f] Downloads v1.7.0
+  [7b1f6079] FileWatching v1.11.0
+  [b77e0a4c] InteractiveUtils v1.11.0
+  [ac6e5ff7] JuliaSyntaxHighlighting v1.12.0
+  [b27032c2] LibCURL v1.0.0
+  [76f85450] LibGit2 v1.11.0
+  [8f399da3] Libdl v1.11.0
+  [37e2e46d] LinearAlgebra v1.13.0
+  [56ddb016] Logging v1.11.0
+  [d6f4376e] Markdown v1.11.0
+  [ca575930] NetworkOptions v1.3.0
+  [44cfe95a] Pkg v1.13.0
+  [de0858da] Printf v1.11.0
+  [3fa0cd96] REPL v1.11.0
+  [9a3f8284] Random v1.11.0
+  [ea8e919c] SHA v1.0.0
+  [9e88b42a] Serialization v1.11.0
+  [6462fe0b] Sockets v1.11.0
+  [2f01184e] SparseArrays v1.13.0
+  [f489334b] StyledStrings v1.11.0
+  [fa267f1f] TOML v1.0.3
+  [a4e569a6] Tar v1.10.0
+  [8dfed614] Test v1.11.0
+  [cf7118a7] UUIDs v1.11.0
+  [4ec0a83e] Unicode v1.11.0
+  [e66e0078] CompilerSupportLibraries_jll v1.5.5+2
+  [deac9b47] LibCURL_jll v8.22.0+0
+  [e37daf67] LibGit2_jll v1.9.7+0
+  [29816b5a] LibSSH2_jll v1.11.104+0
+  [14a3606d] MozillaCACerts_jll v2026.11.5
+  [4536629a] OpenBLAS_jll v0.3.30+1
+  [458c3c95] OpenSSL_jll v3.5.8+0
+  [efcefdf7] PCRE2_jll v10.47.0+0
+  [bea87d4a] SuiteSparse_jll v7.10.1+0
+  [83775a58] Zlib_jll v1.3.2+0
+  [3161d3a3] Zstd_jll v1.5.7+1
+  [8e850b90] libblastrampoline_jll v5.15.0+0
+  [8e850ede] nghttp2_jll v1.70.0+0
+  [3f19e933] p7zip_jll v17.8.5+0
+        Info Packages marked with ⌅ have new versions available but compatibility constraints restrict them from upgrading.
+Precompiling for configuration --code-coverage=none --color=auto --warn-overwrite=yes --depwarn=yes --inline=yes --startup-file=no --track-allocation=none
+   1.7 s  ✓ DiffusionSolver
+  1 dependency successfully precompiled in 2 seconds. 81 already precompiled.
+     Testing Running tests...
+
+Steady MMS (expect order 2):
+  2D Dirichlet, κ = 1
+    N =   16   L2 error = 1.609e-03   
+    N =   32   L2 error = 4.018e-04   order = 2.00
+    N =   64   L2 error = 1.004e-04   order = 2.00
+    N =  128   L2 error = 2.510e-05   order = 2.00
+  3D Dirichlet, κ = 1
+    N =    8   L2 error = 4.579e-03   
+    N =   16   L2 error = 1.138e-03   order = 2.01
+    N =   32   L2 error = 2.841e-04   order = 2.00
+  2D Dirichlet, κ = 1 + x/2
+    N =   16   L2 error = 1.646e-03   
+    N =   32   L2 error = 4.109e-04   order = 2.00
+    N =   64   L2 error = 1.027e-04   order = 2.00
+    N =  128   L2 error = 2.567e-05   order = 2.00
+  2D mixed Neumann/Dirichlet
+    N =   16   L2 error = 3.965e-03   
+    N =   32   L2 error = 9.901e-04   order = 2.00
+    N =   64   L2 error = 2.474e-04   order = 2.00
+    N =  128   L2 error = 6.185e-05   order = 2.00
+  2D inhomogeneous Dirichlet + reaction
+    N =   16   L2 error = 4.041e-03   
+    N =   32   L2 error = 1.018e-03   order = 1.99
+    N =   64   L2 error = 2.550e-04   order = 2.00
+    N =  128   L2 error = 6.380e-05   order = 2.00
+
+Gaussian, Crank–Nicolson with Δt ∝ h (expect order 2):
+  2D
+    N =   16   L2 error = 2.413e-03   
+    N =   32   L2 error = 5.963e-04   order = 2.02
+    N =   64   L2 error = 1.487e-04   order = 2.00
+    N =  128   L2 error = 3.714e-05   order = 2.00
+  3D
+    N =    8   L2 error = 5.974e-03   
+    N =   16   L2 error = 1.399e-03   order = 2.09
+    N =   32   L2 error = 3.452e-04   order = 2.02
+
+Temporal self-convergence on a fixed 64² grid:
+  θ = 1.0   observed orders: 0.97, 0.98
+  θ = 0.5   observed orders: 2.00, 2.00
+
+Coupled steady MMS, error in v (expect order 2):
+  2D
+    N =   16   L2 error = 5.500e-03   
+    N =   32   L2 error = 1.369e-03   order = 2.01
+    N =   64   L2 error = 3.418e-04   order = 2.00
+  two-way coupling: lagged vs converged sub-iterations differ by 1.43e-04 (relative)
+
+Q1 Galerkin, steady MMS (expect order 2):
+  2D Dirichlet, κ = 1
+    N =   16   L2 error = 1.603e-03   
+    N =   32   L2 error = 4.014e-04   order = 2.00
+    N =   64   L2 error = 1.004e-04   order = 2.00
+    N =  128   L2 error = 2.510e-05   order = 2.00
+  2D Dirichlet, κ = 1, lumped load
+    N =   16   L2 error = 4.843e-03   
+    N =   32   L2 error = 1.206e-03   order = 2.01
+    N =   64   L2 error = 3.013e-04   order = 2.00
+    N =  128   L2 error = 7.530e-05   order = 2.00
+  3D Dirichlet, κ = 1
+    N =    8   L2 error = 4.508e-03   
+    N =   16   L2 error = 1.134e-03   order = 1.99
+    N =   32   L2 error = 2.838e-04   order = 2.00
+  2D Dirichlet, κ = 1 + x/2 (element-wise)
+    N =   16   L2 error = 1.591e-03   
+    N =   32   L2 error = 3.982e-04   order = 2.00
+    N =   64   L2 error = 9.958e-05   order = 2.00
+    N =  128   L2 error = 2.490e-05   order = 2.00
+  2D inhomogeneous Neumann (natural BC)
+    N =   16   L2 error = 3.234e-03   
+    N =   32   L2 error = 8.090e-04   order = 2.00
+    N =   64   L2 error = 2.023e-04   order = 2.00
+    N =  128   L2 error = 5.057e-05   order = 2.00
+  2D inhomogeneous Dirichlet + reaction
+    N =   16   L2 error = 5.692e-04   
+    N =   32   L2 error = 1.418e-04   order = 2.01
+    N =   64   L2 error = 3.542e-05   order = 2.00
+    N =  128   L2 error = 8.852e-06   order = 2.00
+
+Q1 Gaussian, Crank–Nicolson with Δt ∝ h (expect order 2):
+  2D, consistent mass
+    N =   16   L2 error = 2.735e-03   
+    N =   32   L2 error = 6.923e-04   order = 1.98
+    N =   64   L2 error = 1.736e-04   order = 2.00
+    N =  128   L2 error = 4.343e-05   order = 2.00
+  2D, lumped mass
+    N =   16   L2 error = 3.953e-03   
+    N =   32   L2 error = 9.626e-04   order = 2.04
+    N =   64   L2 error = 2.391e-04   order = 2.01
+    N =  128   L2 error = 5.968e-05   order = 2.00
+  3D, consistent mass
+    N =    8   L2 error = 6.498e-03   
+    N =   16   L2 error = 1.713e-03   order = 1.92
+    N =   32   L2 error = 4.339e-04   order = 1.98
+  MG-CG iterations, 2D, N = (32, 64, 128, 256): [8, 8, 8, 8]
+  MG-CG iterations, 3D, N = (16, 32, 64): [9, 9, 9]
+Test Summary:   | Pass  Total   Time
+DiffusionSolver |  404    404  54.8s
+     Testing DiffusionSolver tests passed 
+
+real	1m3.633s
+user	1m1.662s
+sys	0m1.894s
