@@ -49,6 +49,34 @@ for disc in (:fv, :q1), (D, N) in ((2, 128), (3, 32))
             uppercase(string(disc)), D, N, du, dv, iuc, ivc, iug, ivg, ok ? "OK" : "MISMATCH")
 end
 
+println("\nMultigrid-preconditioned CG vs Jacobi-CG on the GPU (steady solve, κ = 1 + x, rtol 1e-8):")
+function steady_solve(backend, D, N, prec)
+    g = CartesianGrid(ntuple(_ -> N, D), ntuple(_ -> 0.0, D), ntuple(_ -> 1.0, D))
+    dc = SerialDecomposition(g; backend=backend)
+    ctx = TermContext(dc, uniform_bcs(D, Dirichlet(0.0)), Dict{Symbol,Any}())
+    A = DiffusionSolver.ImplicitOperator((Diffusion(x -> 1 + x[1], dc),), ctx, 0.0, 1.0, Field(:t, dc))
+    b = set!(Field(:b, dc), x -> sin(7x[1]) * cos(5x[D]) + x[2])
+    x = Field(:x, dc)
+    s = CG(rtol=1e-8, preconditioner=prec, maxiter=20_000)
+    ws = DiffusionSolver.workspace(s, x)
+    DiffusionSolver.solve!(x, A, b, s, ws)                    # warm-up (compile, build hierarchy)
+    fill!(x.data, 0)
+    DiffusionSolver.synchronize_backend(dc)
+    t = @elapsed begin
+        st = DiffusionSolver.solve!(x, A, b, s, ws)
+        DiffusionSolver.synchronize_backend(dc)
+    end
+    return host_interior(x), st.iterations, t
+end
+for (D, N) in ((2, 1024), (3, 128))
+    xj, ij, tj = steady_solve(CUDA.CUDABackend(), D, N, nothing)
+    xm, im, tm = steady_solve(CUDA.CUDABackend(), D, N, Multigrid())
+    _, imc, _ = steady_solve(DiffusionSolver.default_backend(), D, N ÷ 4, Multigrid())
+    diff = maximum(abs, xj .- xm) / maximum(abs, xj)
+    @printf("  %dD N=%-5d Jacobi-CG %5d its %8.3f s | MG-CG %3d its %8.3f s | speed-up %5.1fx | rel. diff %.1e | MG its at N/4 on CPU: %d\n",
+            D, N, ij, tj, im, tm, tj / tm, diff, imc)
+end
+
 println("\nThroughput (compare T_eff with your measured copy bandwidth, ~401 GB/s on the RTX 3070):")
 for disc in ("fv", "q1"), (D, N, prec) in ((3, 256, "f64"), (3, 256, "f32"), (2, 4096, "f64"))
     run(`$(Base.julia_cmd()) --project=$(Base.active_project()) $(joinpath(@__DIR__, "bench_kernels.jl")) $D $N cuda $prec $disc`)

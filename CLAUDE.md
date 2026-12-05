@@ -16,7 +16,7 @@ verification table and roadmap.
   may load mismatched libraries.
 
 ## Commands
-- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (370 tests)
+- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (404 tests)
 - CPU vs GPU check + throughput: `julia --project=@gpu benchmark/gpu_check.jl`
 - Throughput sweep to CSV: `julia --project=@gpu benchmark/sweep.jl cuda results/<name>.csv 3`
 - Per-kernel GPU profile of CG: `julia --project=@gpu benchmark/profile_cg.jl [D N f64]`
@@ -49,9 +49,13 @@ FV uses SerialDecomposition; FE uses Q1Space. Same terms, BCs, solver.
 ## Status
 Done: FV solver; KernelAbstractions GPU port (CPU/GPU agree to ~1e-15); fused CG (15 array
 passes/iteration) with device-resident scalars; Q1 Galerkin FE (matches independently
-assembled M, K to 1e-12; second order; same accuracy as FV on the same grid).
-Not yet: Q1 GPU results; MPI backend (`MPIDecomposition`, which Shouvik wants to write himself
-with guidance); geometric multigrid preconditioner; Q2 elements; advection + SUPG (pending
+assembled M, K to 1e-12; second order; same accuracy as FV on the same grid); Q1 GPU
+slowdown fixed by computing element-matrix entries arithmetically (no run-time tuple
+indexing in kernels: it spills to local memory on GPUs); geometric multigrid
+preconditioner for FV (`CG(preconditioner=Multigrid())`, 8–9 iterations at any mesh size).
+Not yet: Q1 GPU results; GPU timing of multigrid; Q1 multigrid (nodal transfers); red-black Gauss–Seidel
+smoother; MPI backend (`MPIDecomposition`, which Shouvik wants to write himself with
+guidance); Q2 elements; advection + SUPG (pending
 supervisors); comparison with the lab solver.
 
 ## Git

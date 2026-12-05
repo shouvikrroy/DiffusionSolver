@@ -46,10 +46,14 @@ const CG_PASSES_PER_ITERATION_UNFUSED = 24
 abstract type AbstractLinearSolver end
 
 """
-    CG(; rtol=1e-10, atol=1e-14, maxiter=10_000, jacobi=true, check_every=0)
+    CG(; rtol=1e-10, atol=1e-14, maxiter=10_000, jacobi=true, check_every=0, preconditioner=nothing)
 
 Preconditioned conjugate gradient for symmetric positive definite operators.
 Converges when `|r| <= max(rtol*|b|, atol)`.
+
+Preconditioner: Jacobi (`jacobi=true`, default), none (`jacobi=false`), or geometric
+multigrid (`preconditioner=Multigrid()`), whose iteration count does not grow with mesh
+refinement.
 
 `check_every`: how often (in iterations) the host checks convergence. `0` = automatic:
 every iteration on the CPU backend (checking is free there), every 10 on GPUs (each check
@@ -61,6 +65,7 @@ Base.@kwdef struct CG{T<:Real} <: AbstractLinearSolver
     maxiter::Int = 10_000
     jacobi::Bool = true
     check_every::Int = 0
+    preconditioner::Any = nothing
 end
 
 check_interval(s::CG, ::KernelAbstractions.CPU) = s.check_every > 0 ? s.check_every : 1
@@ -99,6 +104,8 @@ struct CGWorkspace{F<:Field,S,P}
     sc::S          # device scalars (+ residual history)
     partials::P    # preallocated reduction buffer
     check_every::Int
+    z::F           # preconditioned residual (general preconditioners only)
+    mg::Base.RefValue{Any}   # cached multigrid hierarchy (rebuilt if α, β or terms change)
 end
 
 function workspace(s::CG, f::Field)
@@ -106,7 +113,7 @@ function workspace(s::CG, f::Field)
     k = check_interval(s, compute_backend(d))
     sc = KernelAbstractions.zeros(compute_backend(d), eltype(f), SC_NFIXED + k)
     return CGWorkspace(similar(f, :cg_r), similar(f, :cg_p), similar(f, :cg_Ap), similar(f, :cg_Minv),
-                       sc, reduction_buffer(d, eltype(f)), k)
+                       sc, reduction_buffer(d, eltype(f)), k, similar(f, :cg_z), Ref{Any}(nothing))
 end
 
 # ---- post steps: run on the device right after a reduction is finalised ----
@@ -165,6 +172,7 @@ end
 Solve `A x = b` starting from the current `x`.
 """
 function solve!(x::Field, A, b::Field, s::CG, ws::CGWorkspace)
+    s.preconditioner isa Multigrid && return solve_mgcg!(x, A, b, s, ws)
     r, p, Ap, Minv, sc, partials = ws.r, ws.p, ws.Ap, ws.Minv, ws.sc, ws.partials
     d = x.decomp
     k_check = ws.check_every
@@ -201,6 +209,83 @@ function solve!(x::Field, A, b::Field, s::CG, ws::CGWorkspace)
                 rj <= tol && return SolveStats(last_check + jj, rj, true, k)
             end
             rnorm = sqrt(max(h[SC_NFIXED+j], zero(eltype(h))))
+            last_check = k
+        end
+    end
+    return SolveStats(s.maxiter, rnorm, false, s.maxiter)
+end
+
+# ----------------------------------------------------------------------------
+# PCG with a general preconditioner z = B r (multigrid). Same device-resident scalars and
+# periodic convergence check as above; z is stored because B is not a diagonal.
+# ----------------------------------------------------------------------------
+
+"r = b − Ap;  returns (r·r, 0)"
+@inline function _cg_init_r_cell(I, r, b, Ap)
+    @inbounds ri = b[I] - Ap[I]
+    @inbounds r[I] = ri
+    return (ri * ri, zero(ri))
+end
+
+"x += αp;  r −= αAp;  returns (r·r, 0).  α from the device scalars."
+@inline function _cg_update_r_cell(I, x, r, p, Ap, sc)
+    @inbounds α = sc[SC_ALPHA]
+    @inbounds x[I] += α * p[I]
+    @inbounds ri = r[I] - α * Ap[I]
+    @inbounds r[I] = ri
+    return (ri * ri, zero(ri))
+end
+
+"p = z + βp"
+@kernel function cg_direction_z_kernel!(p, @Const(z), @Const(sc), offset)
+    I = @index(Global, Cartesian) + offset
+    @inbounds β = sc[SC_BETA]
+    @inbounds p[I] = z[I] + β * p[I]
+end
+
+"p = z (start of PCG)"
+@kernel function copy_interior_kernel!(dst, @Const(src), offset)
+    I = @index(Global, Cartesian) + offset
+    @inbounds dst[I] = src[I]
+end
+
+function solve_mgcg!(x::Field, A, b::Field, s::CG, ws::CGWorkspace)
+    r, p, Ap, z, sc, partials = ws.r, ws.p, ws.Ap, ws.z, ws.sc, ws.partials
+    d = x.decomp
+    k_check = ws.check_every
+    h = ws.mg[]
+    if h === nothing || !matches(h, A)
+        h = build_hierarchy(A, x, s.preconditioner)
+        ws.mg[] = h
+    end
+
+    tol = max(s.rtol * norm_interior(b), s.atol)
+    apply!(Ap, A, x)
+    reduce2_into!(sc, SC_RR, SC_SCRATCH, NoPost(), _cg_init_r_cell, d, partials, r.data, b.data, Ap.data)
+    rnorm = sqrt(Array(sc)[SC_RR])
+    rnorm <= tol && return SolveStats(0, rnorm, true, 0)
+    vcycle!(z, r, h)
+    launch_interior!(copy_interior_kernel!, d, p.data, z.data)
+    reduce2_into!(sc, SC_RZ, SC_SCRATCH, NoPost(), _dot_cell, d, partials, r.data, z.data)
+
+    last_check = 0
+    for k in 1:s.maxiter
+        apply!(Ap, A, p)
+        reduce2_into!(sc, SC_PAP, SC_SCRATCH, AlphaPost(), _dot_cell, d, partials, p.data, Ap.data)
+        reduce2_into!(sc, SC_RR, SC_SCRATCH, NoPost(), _cg_update_r_cell, d, partials,
+                      x.data, r.data, p.data, Ap.data, sc)
+        vcycle!(z, r, h)
+        j = k - last_check
+        reduce2_into!(sc, SC_RZNEW, SC_SCRATCH, BetaPost(j), _dot_cell, d, partials, r.data, z.data)
+        launch_interior!(cg_direction_z_kernel!, d, p.data, z.data, sc)
+
+        if j == k_check || k == s.maxiter
+            hs = Array(sc)
+            for jj in 1:j
+                rj = sqrt(max(hs[SC_NFIXED+jj], zero(eltype(hs))))
+                rj <= tol && return SolveStats(last_check + jj, rj, true, k)
+            end
+            rnorm = sqrt(max(hs[SC_NFIXED+j], zero(eltype(hs))))
             last_check = k
         end
     end

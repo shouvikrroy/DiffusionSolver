@@ -23,6 +23,31 @@ write_vtk("u.vtk", u)
 Run the tests with `julia --project=. -e 'using Pkg; Pkg.test()'` and the example with
 `julia --project=. examples/gaussian_2d.jl`.
 
+## Multigrid preconditioning
+
+`CG(preconditioner=Multigrid())` preconditions CG with a geometric multigrid V-cycle,
+like the pressure solvers in WaterLily (geometric multigrid) and OpenFOAM (GAMG). Plain
+CG needs about √κ iterations, and κ ∝ 1/h², so iterations double with every refinement.
+Multigrid makes the iteration count independent of the mesh:
+
+| Steady solve, random b, rtol 1e-8 | Jacobi-CG | MG-CG |
+|---|---|---|
+| 2D 32² → 512² | 98 → 1446 | 8 at every size |
+| 3D 16³ → 96³ | 60 → 338 | 9 at every size |
+| 2D 256², κ = 1 + 10x, mixed BCs | 1153 | 9 |
+
+How it works:
+
+- **Smoother:** damped Jacobi (ω = 2D/(2D+1)) removes high-frequency error.
+- **Coarse-grid correction:** halved grids handle the smooth error that's left.
+- **Transfers:** trilinear prolongation for cell-centred grids, with restriction as its
+  scaled transpose (R = Pᵀ/2^D), and boundary ghosts folded in.
+- **Coarse operators** are rediscretised: the same terms (κ averaged), BCs, α and β.
+- **CG requires a symmetric preconditioner.** Equal pre- and post-smoothing plus
+  R ∝ Pᵀ make the V-cycle symmetric positive definite, and a test checks this.
+- **The hierarchy is cached** and rebuilt only if α, β or the terms change.
+- **Scope:** finite volume only for now. Q1 needs nodal transfers.
+
 ## Finite elements (Q1 Galerkin)
 
 Swap the decomposition for a `Q1Space`; terms, boundary conditions, integrators and
@@ -169,6 +194,9 @@ In the FE version, this is where SUPG gets attached.
 | Q1 Gaussian, CN, consistent / lumped mass | 2 | 2.00 / 2.00 |
 | Q1 temporal order BE / CN | 1 / 2 | pass |
 | Q1 conservation (zero flux), coupling, forward Euler with lumped mass | – | pass |
+| Multigrid: R = Pᵀ/2^D, symmetric positive definite V-cycle | exact | pass |
+| MG-CG iterations independent of N (2D, 3D) | constant | 8 / 9 |
+| MG-CG vs Jacobi-CG solution; MMS order; transient conservation | – | pass |
 
 ## Performance work (steps 1–2: GPU port and CG fusion)
 

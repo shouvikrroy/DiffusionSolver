@@ -335,5 +335,6 @@ end
 end
 
 include("q1_tests.jl")
+include("multigrid_tests.jl")
 
 end

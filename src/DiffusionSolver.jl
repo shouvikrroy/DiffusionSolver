@@ -13,6 +13,7 @@ Layers (each one swappable without touching the others):
     boundary_conditions.jl  physical BCs imposed through ghost cells
     terms.jl                physics as a sum of terms: Diffusion, Source, LinearReaction, FieldCoupling
     operators.jl            matrix-free evaluation of du/dt = F(u) and its linearisation
+    multigrid.jl            geometric multigrid V-cycle (CG preconditioner)
     linear_solvers.jl       matrix-free preconditioned CG
     time_integration.jl     theta method in residual (Newton-ready) form
     problem.jl              single-field problems + partitioned multiphysics driver
@@ -32,6 +33,7 @@ include("fields.jl")
 include("boundary_conditions.jl")
 include("terms.jl")
 include("operators.jl")
+include("multigrid.jl")
 include("linear_solvers.jl")
 include("time_integration.jl")
 include("problem.jl")
@@ -53,7 +55,7 @@ export AbstractBC, Dirichlet, Neumann, BoundaryConditions, uniform_bcs, fill_gho
 export AbstractTerm, Diffusion, Source, LinearReaction, FieldCoupling, TermContext
 export rhs!, jvp!, add_diagonal!, is_implicit, is_symmetric, required_ghost_width, stable_dt
 # solvers and time integration
-export AbstractLinearSolver, CG, SolveStats
+export AbstractLinearSolver, CG, SolveStats, Multigrid
 export ThetaMethod, BackwardEuler, CrankNicolson, ForwardEuler
 export FieldProblem, MultiPhysicsProblem, step!, run!, solve_steady!, field
 # io
