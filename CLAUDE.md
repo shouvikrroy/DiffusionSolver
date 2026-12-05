@@ -1,0 +1,59 @@
+# DiffusionSolver.jl: notes for Claude Code
+
+Research code for Shouvik Roy (Columbia CBRL): a modular, matrix-free 2D/3D diffusion solver
+in Julia, built to be compared against an existing lab solver. Goals: multiphysics, modular,
+parallel (GPU now, MPI next, lab cluster later). README.md has the full architecture,
+verification table and roadmap.
+
+## Environment (this machine)
+- WSL2 Ubuntu, Julia 1.13 via juliaup, repo at `~/projects/DiffusionSolver`
+- GPU: RTX 3070 8 GB. FP64 runs at 1/64 rate, so Float64 stencils are compute-limited here;
+  Float32 shows memory efficiency. Measured copy bandwidth ≈ 401 GB/s (the T_eff ceiling).
+- `julia --project=.` is the package env (CPU only). `julia --project=@gpu` has CUDA,
+  KernelAbstractions and this repo `Pkg.develop`ed: use it for anything GPU.
+- Load CUDA with `import CUDA`, never `using CUDA`: CUDA exports its own `CG`, which clashes.
+- A system CUDA 12.5 toolkit exists; run GPU Julia with `LD_LIBRARY_PATH=` cleared, or CUDA.jl
+  may load mismatched libraries.
+
+## Commands
+- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (210 tests)
+- CPU vs GPU check + throughput: `julia --project=@gpu benchmark/gpu_check.jl`
+- Throughput sweep to CSV: `julia --project=@gpu benchmark/sweep.jl cuda results/<name>.csv 3`
+- Per-kernel GPU profile of CG: `julia --project=@gpu benchmark/profile_cg.jl [D N f64]`
+- Long runs: start them inside `tmux` so they survive disconnects.
+
+## Code map (src/)
+grid → decomposition (ALL parallelism + compute backend) → kernels (launch + fused reductions)
+→ fields → boundary_conditions → terms (physics as a tuple of terms) → operators (matrix-free
+J = αM − βL, mass-matrix hooks) → linear_solvers (fused, device-resident PCG) →
+time_integration (θ-method) → problem (Newton residual form, partitioned multiphysics) →
+q1.jl (Q1 Galerkin FE via Q1Space) → io (VTK).
+FV uses SerialDecomposition; FE uses Q1Space. Same terms, BCs, solver.
+
+## Conventions and lessons (follow these)
+- Every change keeps `Pkg.test()` green; new features come with MMS/convergence tests.
+- User functions in BCs/sources/couplings run inside kernels: no non-const globals, no
+  host arrays/Dicts. The KA CPU backend compiles like a GPU and catches this as InvalidIRError.
+- Kernel arguments must be isbits (no allocation, no `collect` inside kernels).
+- Scalars passed to kernels are converted to the field eltype (a Float64 κ in a Float32
+  kernel silently promotes everything to slow FP64).
+- CPU backend: barriers and tuple-heavy kernels are slow under KA's CPU (POCL) backend, so
+  reductions and the Q1 27-point stencil have plain threaded-loop CPU methods; the GPU kernel
+  path is tested on CPU via `invoke` (see tests). Hoist branches out of hot loops.
+- CG keeps α, β and dot products on the device; the host checks convergence every
+  `check_every` iterations (auto: 10 GPU, 1 CPU). Compare iteration counts only with equal
+  `check_every`.
+- Benchmarks on this desktop are noisy (display, browser, clocks): report medians, quote
+  best times alongside, and run with GPU-heavy apps closed.
+
+## Status
+Done: FV solver; KernelAbstractions GPU port (CPU/GPU agree to ~1e-15); fused CG (15 array
+passes/iteration) with device-resident scalars; Q1 Galerkin FE (matches independently
+assembled M, K to 1e-12; second order; same accuracy as FV on the same grid).
+Not yet: Q1 GPU results; MPI backend (`MPIDecomposition`, which Shouvik wants to write himself
+with guidance); geometric multigrid preconditioner; Q2 elements; advection + SUPG (pending
+supervisors); comparison with the lab solver.
+
+## Git
+Remote: github.com/shouvikrroy/DiffusionSolver (private). Commit with clear messages and push
+when a change is complete and tested. Results of runs go under `results/`.
