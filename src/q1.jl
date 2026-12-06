@@ -85,6 +85,8 @@ nranks(::Q1Space) = 1
 compute_backend(d::Q1Space) = d.backend
 dof_shift(::Q1Space) = 1
 identity_mass(::Q1Space) = false
+# weak-form residual entries are ≈ V × (pointwise value), so ‖r‖_L2 ≈ |r|₂ / √V
+atol_scale(d::Q1Space) = sqrt(cell_volume(global_grid(d)))
 
 const Q1Context = TermContext{<:Q1Space}
 

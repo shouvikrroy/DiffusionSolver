@@ -16,7 +16,7 @@ verification table and roadmap.
   may load mismatched libraries.
 
 ## Commands
-- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (404 tests)
+- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (428 tests)
 - CPU vs GPU check + throughput: `julia --project=@gpu benchmark/gpu_check.jl`
 - Throughput sweep to CSV: `julia --project=@gpu benchmark/sweep.jl cuda results/<name>.csv 3`
 - Per-kernel GPU profile of CG: `julia --project=@gpu benchmark/profile_cg.jl [D N f64]`
@@ -43,6 +43,9 @@ FV uses SerialDecomposition; FE uses Q1Space. Same terms, BCs, solver.
 - CG keeps α, β and dot products on the device; the host checks convergence every
   `check_every` iterations (auto: 10 GPU, 1 CPU). Compare iteration counts only with equal
   `check_every`.
+- CG `atol` bounds the L2 norm of the residual as a density (`atol_scale(decomp)`: 1/√V for
+  FV, √V for Q1's weak-form residuals), so it is mesh- and discretisation-independent. A new
+  discretisation must define `atol_scale`, or its solves stop at the wrong level.
 - Benchmarks on this desktop are noisy (display, browser, clocks): report medians, quote
   best times alongside, and run with GPU-heavy apps closed.
 

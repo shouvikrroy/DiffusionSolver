@@ -49,7 +49,10 @@ abstract type AbstractLinearSolver end
     CG(; rtol=1e-10, atol=1e-14, maxiter=10_000, jacobi=true, check_every=0, preconditioner=nothing)
 
 Preconditioned conjugate gradient for symmetric positive definite operators.
-Converges when `|r| <= max(rtol*|b|, atol)`.
+Converges when `|r|₂ <= max(rtol*|b|₂, atol*atol_scale(decomp))`: `atol` bounds the
+discrete L2 norm of the residual expressed as a density, so it means the same for finite
+volume and Q1 (whose weak-form residuals carry a factor of the cell volume) and does not
+depend on the mesh size.
 
 Preconditioner: Jacobi (`jacobi=true`, default), none (`jacobi=false`), or geometric
 multigrid (`preconditioner=Multigrid()`), whose iteration count does not grow with mesh
@@ -186,7 +189,7 @@ function solve!(x::Field, A, b::Field, s::CG, ws::CGWorkspace)
     end
 
     # setup: two host syncs per solve (|b| and the initial residual), none per iteration
-    tol = max(s.rtol * norm_interior(b), s.atol)
+    tol = max(s.rtol * norm_interior(b), s.atol * atol_scale(d))
     apply!(Ap, A, x)
     reduce2_into!(sc, SC_RR, SC_RZ, NoPost(), _cg_init_cell, d, partials,
                   r.data, p.data, b.data, Ap.data, Minv.data)
@@ -259,7 +262,7 @@ function solve_mgcg!(x::Field, A, b::Field, s::CG, ws::CGWorkspace)
         ws.mg[] = h
     end
 
-    tol = max(s.rtol * norm_interior(b), s.atol)
+    tol = max(s.rtol * norm_interior(b), s.atol * atol_scale(d))
     apply!(Ap, A, x)
     reduce2_into!(sc, SC_RR, SC_SCRATCH, NoPost(), _cg_init_r_cell, d, partials, r.data, b.data, Ap.data)
     rnorm = sqrt(Array(sc)[SC_RR])

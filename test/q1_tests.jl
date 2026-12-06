@@ -248,4 +248,36 @@ end
     @test length(lines) == 10 + 25
 end
 
+@testset "CG atol: same meaning for FV and Q1, independent of the mesh" begin
+    # Solve (M − βL) x = M u₀ to atol only (rtol = 0). Measured as an L2 density
+    # (FV: √V |r|₂, Q1 weak form: |r|₂ / √V), the true final residual must be ≤ atol and
+    # not far below it. Before atol was scaled, Q1 stopped at |r|₂ ≤ atol, i.e. an L2
+    # residual of atol/√V (64× atol at N = 64).
+    τ = 1e-6
+    for disc in (:fv, :q1), N in (32, 64), prec in (nothing, Multigrid())
+        disc === :q1 && prec !== nothing && continue       # multigrid: FV only so far
+        g = unit_grid(2, N)
+        dc = disc === :q1 ? Q1Space(g) : SerialDecomposition(g)
+        ctx = TermContext(dc, uniform_bcs(2, Dirichlet(0.0)), Dict{Symbol,Any}())
+        A = DiffusionSolver.ImplicitOperator((Diffusion(1.0),), ctx, 1.0, 0.01, Field(:tmp, dc))
+        # not an eigenvector of the discrete operators (sin(πx)sin(πy) is: CG would solve it exactly in one step)
+        u0 = set!(Field(:u0, dc), x -> exp(2x[1]) * x[2] * (1 - x[2]) + x[1]^3)
+        b = Field(:b, dc)
+        DiffusionSolver.apply_mass!(b, u0, 1.0, ctx)
+        DiffusionSolver.constrain_residual!(b, ctx)
+        x = Field(:x, dc)
+        s = CG(rtol=0.0, atol=τ, check_every=1, preconditioner=prec)
+        st = DiffusionSolver.solve!(x, A, b, s, DiffusionSolver.workspace(s, x))
+        Ax = Field(:Ax, dc); DiffusionSolver.apply!(Ax, A, x)
+        r = Field(:r, dc); interior(r) .= interior(b) .- interior(Ax)
+        DiffusionSolver.constrain_residual!(r, ctx)
+        V = cell_volume(g)
+        rL2 = disc === :q1 ? norm_interior(r) / sqrt(V) : norm_interior(r) * sqrt(V)
+        @test st.converged
+        @test st.iterations > 0
+        @test rL2 <= τ * (1 + 1e-6)
+        @test rL2 >= τ / 1000                             # stopped at atol, not oversolved
+    end
+end
+
 end

@@ -31,6 +31,16 @@ function apply_mass!(out::Field, v::Field, α, ctx::TermContext)
     return out
 end
 
+"""
+    atol_scale(decomp)
+
+Factor `s` such that `|r|₂ ≤ atol·s` means `‖r‖_L2 ≤ atol`, where `‖r‖_L2` is the discrete L2
+norm of the residual expressed as a density (a pointwise value per unit volume). This makes
+the solvers' `atol` independent of the mesh size and the same for every discretisation.
+FV: residual entries are pointwise values, `‖r‖_L2 = √V |r|₂`, so `s = 1/√V` (V = cell volume).
+"""
+atol_scale(d::AbstractDecomposition) = inv(sqrt(cell_volume(global_grid(d))))
+
 "Zero residual entries that are fixed by constraints (Dirichlet nodes in FE). FV: none."
 constrain_residual!(res::Field, ctx::TermContext) = res
 
