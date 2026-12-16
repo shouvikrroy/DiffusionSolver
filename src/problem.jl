@@ -49,8 +49,8 @@ function FieldProblem(u::Field{D}, bcs::BoundaryConditions{D}, terms::Tuple;
     ghost_width(u.decomp) >= ngreq ||
         throw(ArgumentError("terms need ghost width $ngreq, decomposition has $(ghost_width(u.decomp))"))
     if linsolver isa CG && any(t -> is_implicit(t) && !is_symmetric(t), terms)
-        throw(ArgumentError("CG requires a symmetric operator; an implicit term is non-symmetric. " *
-                            "Use a non-symmetric Krylov solver."))
+        throw(ArgumentError("CG requires a symmetric operator; an implicit term is non-symmetric " *
+                            "(e.g. implicit advection). Use GMRES()."))
     end
     mk(s) = similar(u, s)
     return FieldProblem(u, bcs, terms, linsolver, Int(nonlinear_maxiter), Float64(nonlinear_rtol),

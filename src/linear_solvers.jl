@@ -294,3 +294,157 @@ function solve_mgcg!(x::Field, A, b::Field, s::CG, ws::CGWorkspace)
     end
     return SolveStats(s.maxiter, rnorm, false, s.maxiter)
 end
+
+# ============================================================================
+# Restarted GMRES(m) for non-symmetric operators (implicit advection)
+# ============================================================================
+#=
+CG assumes a symmetric operator; advection's linearisation is not symmetric, so an implicit
+treatment needs a Krylov method for general matrices. GMRES(m) builds an orthonormal Krylov
+basis by Arnoldi, minimises the true residual over it, and restarts every m steps to cap
+memory at m+1 vectors. Unlike BiCGStab it cannot break down — it stagnates at worst — which
+matters at high Péclet, where the operator is strongly non-symmetric.
+
+Orthogonalisation — CGS2 (classical Gram–Schmidt, twice). CGS does all its inner products in
+one batch (one Allreduce in MPI, versus modified GS's j sequential reductions); repeating it
+restores orthogonality to machine precision, which matters for the Hessenberg conditioning.
+
+Preconditioning — right Jacobi. Arnoldi runs on A·D⁻¹, and the correction is D⁻¹·(V y), so the
+quantity minimised stays the TRUE residual ‖b − Ax‖. Hence the Arnoldi estimate |g_{k+1}| is
+the real residual norm and the stopping test is identical to CG's: `|r|₂ ≤ max(rtol·|b|₂,
+atol·atol_scale(decomp))`, mesh- and discretisation-independent.
+
+The small (m+1)×m Hessenberg system, its Givens rotations and the back-substitution run on
+the host (a few hundred flops); only the Krylov vectors and the operator applies touch the
+device. The inner products still synchronise once per Arnoldi step — a device-resident
+batched Arnoldi, like the fused CG, is a future optimisation.
+=#
+
+"""
+    GMRES(; rtol=1e-10, atol=1e-14, maxiter=10_000, restart=30, jacobi=true)
+
+Restarted GMRES(`restart`) for general (non-symmetric) operators, e.g. implicit advection.
+Same convergence test and `atol` meaning as [`CG`](@ref). `maxiter` counts Arnoldi steps
+across all restarts; `restart` (= m) is the basis size, trading memory (m+1 vectors) for the
+convergence that a longer basis gives. Right Jacobi preconditioning by default.
+"""
+Base.@kwdef struct GMRES{T<:Real} <: AbstractLinearSolver
+    rtol::T = 1e-10
+    atol::T = 1e-14
+    maxiter::Int = 10_000
+    restart::Int = 30
+    jacobi::Bool = true
+end
+
+struct GMRESWorkspace{F<:Field,T}
+    V::Vector{F}        # Krylov basis, length restart+1
+    z::F                # right-preconditioned vector / correction accumulator
+    Minv::F             # Jacobi preconditioner D⁻¹ (ones if jacobi=false)
+    H::Matrix{T}        # (restart+1) × restart Hessenberg
+    g::Vector{T}        # rotated right-hand side; |g[k+1]| is the residual estimate
+    cs::Vector{T}       # Givens cosines
+    sn::Vector{T}       # Givens sines
+    y::Vector{T}        # least-squares solution
+end
+
+function workspace(s::GMRES, f::Field)
+    m = s.restart
+    m >= 1 || throw(ArgumentError("GMRES restart must be >= 1"))
+    T = eltype(f)
+    V = [similar(f, Symbol(:gmres_v, i)) for i in 1:m+1]
+    return GMRESWorkspace(V, similar(f, :gmres_z), similar(f, :gmres_Minv),
+                          zeros(T, m + 1, m), zeros(T, m + 1), zeros(T, m), zeros(T, m), zeros(T, m))
+end
+
+"Givens rotation (c, s, r) with [c s; −s c]·[a; b] = [r; 0]; hypot guards over/underflow."
+@inline function givens(a::T, b::T) where {T}
+    r = hypot(a, b)
+    return r == 0 ? (one(T), zero(T), zero(T)) : (a / r, b / r, r)
+end
+
+function solve!(x::Field, A, b::Field, s::GMRES, ws::GMRESWorkspace)
+    d = x.decomp
+    T = eltype(x)
+    V, z, Minv = ws.V, ws.z, ws.Minv
+    H, g, cs, sn, y = ws.H, ws.g, ws.cs, ws.sn, ws.y
+    m = s.restart
+
+    if s.jacobi
+        diagonal!(Minv, A)
+        interior(Minv) .= inv.(interior(Minv))
+    else
+        interior(Minv) .= one(T)
+    end
+
+    tol = max(s.rtol * norm_interior(b), s.atol * atol_scale(d))
+    total = 0
+    rnorm = T(Inf)
+
+    while total < s.maxiter
+        # r₀ = b − A x  →  V[1]
+        apply!(V[1], A, x)
+        interior(V[1]) .= interior(b) .- interior(V[1])
+        β = norm_interior(V[1])
+        rnorm = β
+        β <= tol && return SolveStats(total, Float64(β), true, total)
+        interior(V[1]) ./= β
+        fill!(g, zero(T))
+        g[1] = β
+
+        jend = m
+        for j in 1:m
+            total += 1
+            # w = A·D⁻¹·V[j]  →  V[j+1]
+            interior(z) .= interior(Minv) .* interior(V[j])
+            apply!(V[j+1], A, z)
+            # CGS2: classical Gram–Schmidt against V[1..j], run twice
+            for i in 1:j
+                H[i, j] = zero(T)
+            end
+            for _pass in 1:2
+                for i in 1:j
+                    hij = T(dot_interior(V[i], V[j+1]))
+                    H[i, j] += hij
+                    interior(V[j+1]) .-= hij .* interior(V[i])
+                end
+            end
+            hjp = norm_interior(V[j+1])
+            H[j+1, j] = hjp
+            hjp > 0 && (interior(V[j+1]) ./= hjp)
+            # apply the earlier rotations to the new column, then a fresh one to kill H[j+1,j]
+            for i in 1:j-1
+                tmp = cs[i] * H[i, j] + sn[i] * H[i+1, j]
+                H[i+1, j] = -sn[i] * H[i, j] + cs[i] * H[i+1, j]
+                H[i, j] = tmp
+            end
+            c, sg, r = givens(H[j, j], H[j+1, j])
+            cs[j], sn[j] = c, sg
+            H[j, j] = r
+            H[j+1, j] = zero(T)
+            g[j+1] = -sg * g[j]
+            g[j] = c * g[j]
+            rnorm = abs(g[j+1])
+            if rnorm <= tol || total >= s.maxiter
+                jend = j
+                break
+            end
+        end
+
+        # back-substitution H[1:jend,1:jend] y = g[1:jend], then x += D⁻¹·(Σ yᵢ Vᵢ)
+        for i in jend:-1:1
+            acc = g[i]
+            for k in i+1:jend
+                acc -= H[i, k] * y[k]
+            end
+            y[i] = acc / H[i, i]
+        end
+        fill!(z.data, zero(T))
+        for i in 1:jend
+            interior(z) .+= y[i] .* interior(V[i])
+        end
+        interior(x) .+= interior(Minv) .* interior(z)
+
+        rnorm <= tol && return SolveStats(total, Float64(rnorm), true, total)
+    end
+    return SolveStats(total, Float64(rnorm), false, total)
+end

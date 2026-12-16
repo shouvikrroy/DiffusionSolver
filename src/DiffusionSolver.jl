@@ -14,7 +14,7 @@ Layers (each one swappable without touching the others):
     terms.jl                physics as a sum of terms: Diffusion, Source, LinearReaction, FieldCoupling
     operators.jl            matrix-free evaluation of du/dt = F(u) and its linearisation
     multigrid.jl            geometric multigrid V-cycle (CG preconditioner)
-    linear_solvers.jl       matrix-free preconditioned CG
+    linear_solvers.jl       matrix-free preconditioned CG (SPD) and GMRES(m) (non-symmetric)
     time_integration.jl     theta method in residual (Newton-ready) form
     problem.jl              single-field problems + partitioned multiphysics driver
     q1.jl                   Q1 Galerkin finite elements (Q1Space), sharing everything above
@@ -56,7 +56,7 @@ export AbstractTerm, Diffusion, Source, LinearReaction, FieldCoupling, TermConte
 export Advection, AdvectionScheme, Upwind1, Central2, Limited
 export rhs!, jvp!, add_diagonal!, is_implicit, is_symmetric, required_ghost_width, stable_dt
 # solvers and time integration
-export AbstractLinearSolver, CG, SolveStats, Multigrid
+export AbstractLinearSolver, CG, GMRES, SolveStats, Multigrid
 export ThetaMethod, BackwardEuler, CrankNicolson, ForwardEuler
 export FieldProblem, MultiPhysicsProblem, step!, run!, solve_steady!, field
 # io

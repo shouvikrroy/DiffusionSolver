@@ -16,7 +16,7 @@ verification table and roadmap.
   may load mismatched libraries.
 
 ## Commands
-- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (428 tests)
+- Tests (CPU, ~1 min, must stay green): `julia --project=. -e 'using Pkg; Pkg.test()'` (479 tests)
 - CPU vs GPU check + throughput: `julia --project=@gpu benchmark/gpu_check.jl`
 - Throughput sweep to CSV: `julia --project=@gpu benchmark/sweep.jl cuda results/<name>.csv 3`
 - Per-kernel GPU profile of CG: `julia --project=@gpu benchmark/profile_cg.jl [D N f64]`
@@ -25,7 +25,8 @@ verification table and roadmap.
 ## Code map (src/)
 grid → decomposition (ALL parallelism + compute backend) → kernels (launch + fused reductions)
 → fields → boundary_conditions → terms (physics as a tuple of terms) → operators (matrix-free
-J = αM − βL, mass-matrix hooks) → linear_solvers (fused, device-resident PCG) →
+J = αM − βL, mass-matrix hooks) → linear_solvers (fused device-resident PCG; GMRES(m) for
+non-symmetric operators) →
 time_integration (θ-method) → problem (Newton residual form, partitioned multiphysics) →
 q1.jl (Q1 Galerkin FE via Q1Space) → io (VTK).
 FV uses SerialDecomposition; FE uses Q1Space. Same terms, BCs, solver.
@@ -56,14 +57,18 @@ assembled M, K to 1e-12; second order; same accuracy as FV on the same grid); Q1
 slowdown fixed by computing element-matrix entries arithmetically (no run-time tuple
 indexing in kernels: it spills to local memory on GPUs); geometric multigrid
 preconditioner for FV (`CG(preconditioner=Multigrid())`, 8–9 iterations at any mesh size);
-explicit finite-volume advection (`Advection` term, `Upwind1`/`Central2`/`Limited` van Leer
-MUSCL; IMEX with implicit diffusion, CFL-limited; multi-layer ghost fill; is_implicit=false
-so CG stays valid) — this is Phase A of the advection plan.
+finite-volume advection (`Advection` term, `Upwind1`/`Central2`/`Limited` van Leer MUSCL;
+multi-layer ghost fill): explicitly (`implicit=false`, IMEX with implicit diffusion,
+CFL-limited, CG stays valid — Phase A) or implicitly (`implicit=true`, unconditionally
+stable — Phase B); restarted GMRES(m) for the resulting non-symmetric operator (right
+Jacobi precond, CGS2 orthogonalisation, true-residual stopping; verified cell Péclet
+0 → 220). Linear schemes have an exact `jvp!`; `Limited` uses the upwind Jacobian as a
+deferred correction (needs `nonlinear_maxiter>1`). The implicit Jacobian evaluates the
+velocity at t=0 (exact for a steady velocity; Newton corrects a time-dependent one).
 Not yet: Q1 GPU results; GPU timing of multigrid; Q1 multigrid (nodal transfers); red-black Gauss–Seidel
 smoother; MPI backend (`MPIDecomposition`, which Shouvik wants to write himself with
 guidance); Q2 elements; comparison with the lab solver.
-Advection roadmap: Phase A (explicit FV) done; Phase B = implicit advection + GMRES(m)
-(non-symmetric, restarted, CGS2, Jacobi precond; flips the FieldProblem symmetry gate);
+Advection roadmap: Phase A (explicit FV) and Phase B (implicit FV + GMRES) done;
 Phase C = Q1 Galerkin advection then SUPG (steady first, then the transient SUPG mass).
 Velocity is assumed divergence-free (incompressible). Phase A is intended for a project
 presentation.

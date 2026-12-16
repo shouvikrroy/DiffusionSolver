@@ -163,12 +163,18 @@ other through `TermContext.fields`, for example via `FieldCoupling(f, :other_fie
 ## Advection
 
 The `Advection` term adds transport by a given divergence-free (incompressible) velocity
-`a`, as the conservative flux `-∇·(a u)`. It is built in three phases; **Phase A is done**.
+`a`, as the conservative flux `-∇·(a u)`. It is built in three phases; **Phases A and B are done**.
 
 ```julia
 a    = (1.0, 0.5)                              # constant tuple, or a(x,t) -> NTuple{D}
+
+# explicit advection (IMEX with implicit diffusion), CFL-limited — uses CG
 prob = FieldProblem(u, bcs, (Diffusion(0.1), Advection(a, Limited()), Source(f)))
-mp   = MultiPhysicsProblem(prob; integrator=BackwardEuler())   # implicit diffusion
+mp   = MultiPhysicsProblem(prob; integrator=BackwardEuler())
+
+# implicit advection (unconditionally stable), non-symmetric — uses GMRES
+prob = FieldProblem(u, bcs, (Diffusion(0.1), Advection(a, Central2(); implicit=true), Source(f));
+                    linsolver=GMRES())
 ```
 
 **Phase A — explicit advection (done).** Face-flux finite-volume schemes, treated
@@ -187,12 +193,17 @@ Higher-order schemes need two ghost layers: build the decomposition with
 `SerialDecomposition(grid; ghost_width=2)` (the `FieldProblem` constructor checks this).
 `fill_face!` fills every ghost layer by extrapolating the BC's linear profile outward.
 
-**Phase B — implicit advection (next).** For steady convection–diffusion (where an explicit
-term would be absent from `J` and converge to the wrong fixed point) and for CFL-free
-transient, advection enters `J` via `jvp!`. The operator is then non-symmetric, so a
-**GMRES(m)** solver (restarted, CGS2 orthogonalisation, Jacobi preconditioning) is added
-and `FieldProblem` routes non-symmetric problems to it. GMRES is chosen over BiCGStab for
-robustness across the Péclet range (it minimises the residual and cannot break down).
+**Phase B — implicit advection (done).** With `implicit=true` the term enters the implicit
+operator `J = αM − βL` through `jvp!`/`add_diagonal!`, removing the advective CFL (and
+letting a steady solve reach the right fixed point, where an explicit term would be absent
+from `J`). The linearisation is non-symmetric, so a **GMRES(m)** solver (restarted, right
+Jacobi preconditioning, CGS2 orthogonalisation) is added; `FieldProblem` refuses CG for such
+a problem and directs it to `GMRES()`. GMRES is chosen over BiCGStab for robustness across
+the Péclet range — it minimises the true residual and cannot break down (verified converging
+from cell Péclet ≈ 0 to ≈ 220). `Upwind1`/`Central2` are linear, so one Newton step is exact;
+the nonlinear `Limited` flux uses the upwind Jacobian as a deferred correction (set
+`nonlinear_maxiter > 1`), converging to the same TVD solution. The velocity is taken steady
+(evaluated at `t=0`) in the Jacobian; a time-dependent velocity is corrected by Newton.
 
 **Phase C — finite elements.** A Q1 Galerkin advection operator plus SUPG stabilisation
 (steady first, then the transient SUPG mass).
@@ -230,6 +241,13 @@ robustness across the Péclet range (it minimises the residual and cannot break 
 | Upwind / limited monotonicity (no new extrema, TVD) | – | pass |
 | IMEX CFL limit applied under implicit (BE) diffusion | – | warns |
 | Advection–diffusion steady state by IMEX marching | – | pass |
+| GMRES vs CG on an SPD operator | identical | agree to 1e-9 |
+| GMRES on −κΔ+a·∇, cell Péclet 0 → 220 (upwind, central) | converge | pass |
+| Steady convection–diffusion MMS, implicit central + GMRES | 2 | 2.00 |
+| Implicit-GMRES steady = explicit-IMEX-marched steady | – | agree to 1e-6 |
+| Implicit advection removes the advective CFL (50× CFL step) | – | stable, no warning |
+| Implicit Limited deferred correction = explicit Limited steady | – | agree to 1e-5 |
+| FieldProblem refuses CG for implicit advection, accepts GMRES | – | pass |
 
 ## Performance work (steps 1–2: GPU port and CG fusion)
 

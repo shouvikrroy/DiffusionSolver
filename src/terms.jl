@@ -29,11 +29,11 @@ Adding physics = adding a struct + these methods. Nothing else changes.
 ---------------------------------------------------------------------------------
 Advection (see the `Advection` term at the bottom of this file)
 ---------------------------------------------------------------------------------
-Phase A (done): finite-volume `-∇·(a u)` with `Upwind1`/`Central2` face fluxes, treated
-EXPLICITLY. With implicit diffusion this is an IMEX θ-step (unconditionally stable in
-diffusion, CFL-limited in advection); `is_symmetric = false` so a future implicit
-treatment is routed away from CG.
-Phase B (next): implicit advection via `jvp!` + a non-symmetric Krylov solver (GMRES).
+Phase A (done): finite-volume `-∇·(a u)` treated EXPLICITLY. With implicit diffusion this
+is an IMEX θ-step (unconditionally stable in diffusion, CFL-limited in advection).
+Phase B (done): the same term with `implicit = true` enters the implicit operator via
+`jvp!`/`add_diagonal!` and is solved with GMRES (non-symmetric, so `is_symmetric = false`
+routes it away from CG); unconditionally stable, no advective CFL.
 Phase C: the Q1/SUPG finite-element form.
 =#
 
@@ -299,10 +299,11 @@ The cell update is the flux divergence  out[I] -= Σ_d (F_{+,d} − F_{−,d}) /
 shared face is evaluated from the same coordinate on both sides, the discrete flux is
 conservative (one cell's outflux is its neighbour's influx).
 
-Explicit treatment (`is_implicit = false`): advection enters only F(uⁿ), so with implicit
-diffusion the θ-step is IMEX. Its linearisation is non-symmetric, so an implicit treatment
-would need a non-symmetric Krylov solver; `is_symmetric = false` records this and
-`FieldProblem` refuses CG + an implicit non-symmetric term.
+Treatment: `implicit = false` (default) puts advection in F(uⁿ) only — with implicit
+diffusion the θ-step is IMEX (CFL-limited). `implicit = true` puts it in the implicit
+operator J = αM − βL through `jvp!`/`add_diagonal!`, removing the advective CFL. The
+linearisation is non-symmetric, so `is_symmetric = false`: `FieldProblem` refuses CG for an
+implicit advection and GMRES must be used instead.
 =#
 
 abstract type AdvectionScheme end
@@ -344,20 +345,28 @@ scheme_ghost_width(::Limited) = 2
 end
 
 """
-    Advection(velocity, scheme=Upwind1())
+    Advection(velocity, scheme=Upwind1(); implicit=false)
 
 Advection term `-∇·(a u)` for a divergence-free velocity `a`. `velocity` is a constant
 `NTuple{D}` or a function `a(x, t) -> NTuple{D}` (GPU-compatible on GPU backends). `scheme`
-is `Upwind1()`, `Central2()` or `Limited()`. Treated explicitly (IMEX with implicit diffusion).
+is `Upwind1()`, `Central2()` or `Limited()`.
+
+`implicit = false` (default) treats advection explicitly (IMEX with implicit diffusion,
+advective-CFL-limited). `implicit = true` folds it into the implicit operator so the step is
+unconditionally stable; the linearisation is non-symmetric, so the problem must use `GMRES()`
+(not `CG()`). With the nonlinear `Limited` flux, implicit treatment is a deferred correction
+(upwind Jacobian, limited residual): set `nonlinear_maxiter > 1` to reach the TVD solution.
 """
 struct Advection{V,S<:AdvectionScheme} <: AbstractTerm
     velocity::V
     scheme::S
+    implicit::Bool
 end
 
-Advection(velocity) = Advection(velocity, Upwind1())
+Advection(velocity, scheme::AdvectionScheme=Upwind1(); implicit::Bool=false) =
+    Advection(velocity, scheme, implicit)
 
-is_implicit(::Advection) = false
+is_implicit(t::Advection) = t.implicit
 is_symmetric(::Advection) = false
 required_ghost_width(t::Advection) = scheme_ghost_width(t.scheme)
 
@@ -396,6 +405,63 @@ function rhs!(out::Field, term::Advection, u::Field, ctx::TermContext, t)
     launch_interior!(advection_kernel!, ctx.decomp, out.data, u.data, term.velocity,
                      geometry(ctx.decomp), inv_h(ctx.decomp), term.scheme, t)
     return out
+end
+
+# ---- implicit treatment (Phase B): Jacobian-vector product and diagonal --------------
+#=
+With `implicit = true` the advection operator L v = −∇·(a v) joins J = αM − βL and is solved
+by GMRES. The velocity is evaluated at t = 0: for an incompressible *steady* velocity (the
+target of Phase B) this is exact; a time-dependent velocity is then only an approximate
+Jacobian, corrected by extra Newton iterations (it never changes the converged solution,
+which is set by the residual's `rhs!` at the true time).
+
+Upwind1 and Central2 are linear in u, so `jvp!` is exact and one Newton step (the default
+nonlinear_maxiter = 1) solves the implicit step exactly. The van Leer `Limited` flux is
+nonlinear; its Jacobian uses the first-order upwind stencil — a robust M-matrix — so the
+scheme is a deferred correction: the true limited flux sits in the residual, the converged
+solution stays 2nd-order TVD, and nonlinear_maxiter > 1 drives it to convergence.
+=#
+
+# scheme used for the (linear) Jacobian; the nonlinear Limited flux defect-corrects to upwind
+@inline jacobian_scheme(s::AdvectionScheme) = s
+@inline jacobian_scheme(::Limited) = Upwind1()
+
+@kernel function advection_jvp_kernel!(out, @Const(v), a, geom, invh, scheme, t, scale, c1, accumulate, offset)
+    I = @index(Global, Cartesian) + offset
+    @inbounds out[I] = _base(out, I, v, c1, accumulate) - scale * divergence_cell(v, a, geom, invh, scheme, I, t)
+end
+
+function jvp!(out::Field, term::Advection, v::Field, ctx::TermContext, scale, c1, accumulate)
+    T = eltype(out)
+    launch_interior!(advection_jvp_kernel!, ctx.decomp, out.data, v.data, term.velocity,
+                     geometry(ctx.decomp), inv_h(ctx.decomp), jacobian_scheme(term.scheme),
+                     zero(T), T(scale), T(c1), accumulate)
+    return out
+end
+
+# derivative of a face flux a·u_face w.r.t. its left (I) / right (I+e) cell value, for the
+# linear Jacobian schemes. Upwind: the upwind side carries the whole flux; central: half each.
+@inline dflux_dleft(::Upwind1, af) = max(af, zero(af))
+@inline dflux_dleft(::Central2, af) = af / 2
+@inline dflux_dright(::Upwind1, af) = min(af, zero(af))
+@inline dflux_dright(::Central2, af) = af / 2
+
+@kernel function advection_diag_kernel!(dg::AbstractArray{T,D}, a, geom, invh, scheme, t, offset) where {T,D}
+    I = @index(Global, Cartesian) + offset
+    acc = zero(T)
+    for d in 1:D
+        ap = face_velocity(a, geom, I, d, 2, t, T)     # "+" face: I is its left cell
+        am = face_velocity(a, geom, I, d, 1, t, T)     # "−" face: I is its right cell
+        acc -= (dflux_dleft(scheme, ap) - dflux_dright(scheme, am)) * invh[d]
+    end
+    @inbounds dg[I] += acc
+end
+
+function add_diagonal!(diag::Field, term::Advection, ctx::TermContext)
+    T = eltype(diag)
+    launch_interior!(advection_diag_kernel!, ctx.decomp, diag.data, term.velocity,
+                     geometry(ctx.decomp), inv_h(ctx.decomp), jacobian_scheme(term.scheme), zero(T))
+    return diag
 end
 
 # peak |a_d| over the domain (host; evaluated at t = 0 for a time-dependent velocity)
