@@ -1,5 +1,6 @@
 #=
-Physical boundary conditions, imposed through the first ghost layer.
+Physical boundary conditions, imposed through the ghost layers (all `ghost_width` of
+them; a scheme that reads two ghost cells, such as higher-order advection, gets both).
 
 For a boundary face between owned cell I and ghost cell G (spacing h):
 
@@ -9,9 +10,13 @@ For a boundary face between owned cell I and ghost cell G (spacing h):
   Neumann  du/dn = g (outward):     u_G = u_I + h*g
       (central difference across the face)
 
+Layer ℓ (ℓ = 1, 2, ...) extrapolates the same linear profile outward: Dirichlet
+u_Gℓ = 2ℓg − (2ℓ−1)u_I, Neumann u_Gℓ = u_I + ℓ·h·g. Layer 1 is the rule above.
+
 Only faces that `is_physical_boundary` reports are filled here. Faces shared with a
 neighbouring process are filled by `exchange_halo!`. Corner/edge ghosts are never
-filled because the 2nd-order diffusion stencil does not read them.
+filled because the stencils (diffusion, and axis-aligned advection fluxes) read only
+along-axis ghosts.
 
 BC data `g` may be a number or a function g(x, t). Functions are evaluated inside a
 device kernel, so on a GPU they must be GPU-compatible (plain math, closures over
@@ -51,9 +56,12 @@ Neumann: u_G = u_I removes it.
 diag_weight(::Dirichlet) = 2
 diag_weight(::Neumann) = 0
 
-# ghost value from (interior value, BC data, spacing):  kernel-side rules
-@inline ghost_value(::Dirichlet, uI, g, h) = 2g - uI
-@inline ghost_value(::Neumann, uI, g, h) = uI + h * g
+# value of the ℓ-th ghost layer (ℓ = 1, 2, ...) from (interior value, BC data, spacing):
+# the linear profile through the boundary cell centre is extrapolated outward, so the
+# formulas reduce to the usual single-layer rules at ℓ = 1 and stay 2nd order for ℓ = 2
+# (needed by higher-order advection schemes that read two ghost layers).
+@inline ghost_value(::Dirichlet, uI, g, h, ℓ) = 2ℓ * g - (2ℓ - 1) * uI
+@inline ghost_value(::Neumann, uI, g, h, ℓ) = uI + ℓ * h * g
 
 """
     BoundaryConditions((low1, high1), (low2, high2), ...)
@@ -77,12 +85,16 @@ Base.getindex(b::BoundaryConditions, dim::Integer, side::Integer) = b.faces[dim]
 Base.ndims(::BoundaryConditions{D}) where {D} = D
 
 @kernel function bc_face_kernel!(A::AbstractArray{T}, bc, geom, dim, side, ghost_step, h, t,
-                                 homogeneous, face_offset) where {T}
+                                 homogeneous, ng, face_offset) where {T}
     J = @index(Global, Cartesian)
     I = J + face_offset
-    G = I + ghost_step
     g = homogeneous ? zero(T) : T(evalbc(bc.g, face_center(geom, I, dim, side), t))
-    @inbounds A[G] = ghost_value(bc, A[I], g, h)
+    @inbounds uI = A[I]
+    G = I
+    for ℓ in 1:ng
+        G += ghost_step
+        @inbounds A[G] = ghost_value(bc, uI, g, h, ℓ)
+    end
 end
 
 function fill_face!(A::AbstractArray{T,D}, bc::AbstractBC, decomp, dim, side, t,
@@ -92,7 +104,8 @@ function fill_face!(A::AbstractArray{T,D}, bc::AbstractBC, decomp, dim, side, t,
     ghost_step = (side == 1 ? -1 : 1) * unit(Val(D), dim)
     h = global_grid(decomp).h[dim]
     bc_face_kernel!(compute_backend(decomp))(A, bc, geometry(decomp), dim, side, ghost_step,
-                                             h, t, homogeneous, face_offset; ndrange=size(face))
+                                             h, t, homogeneous, ghost_width(decomp), face_offset;
+                                             ndrange=size(face))
     return A
 end
 

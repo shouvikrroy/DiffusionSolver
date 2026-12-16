@@ -334,6 +334,7 @@ end
     @test length(lines) == 10 + 16
 end
 
+include("advection_tests.jl")
 include("q1_tests.jl")
 include("multigrid_tests.jl")
 

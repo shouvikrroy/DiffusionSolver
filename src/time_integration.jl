@@ -34,9 +34,21 @@ BackwardEuler() = ThetaMethod(1.0)
 CrankNicolson() = ThetaMethod(0.5)
 ForwardEuler() = ThetaMethod(0.0)
 
-"Explicit stability limit of the θ-method for the given terms (Inf if unconditionally stable)."
+"""
+Explicit stability limit of the θ-method for the given terms (Inf if unconditionally
+stable). Terms split by how they are advanced:
+
+  - *Implicit* terms (in the Jacobian) are unconditionally stable for θ ≥ 1/2; below that
+    they inherit the θ-method limit `stable_dt / (1 − 2θ)`.
+  - *Explicit* terms (`is_implicit = false`, e.g. advection in the IMEX split) are advanced
+    forward-Euler at uⁿ regardless of θ, so their `stable_dt` (a CFL limit) always applies.
+
+The limit is the smaller of the two.
+"""
 function theta_stability_limit(method::ThetaMethod, terms::Tuple, decomp)
-    method.θ >= 0.5 && return Inf
-    dt = minimum((stable_dt(term, decomp) for term in terms); init=Inf)
-    return dt / (1 - 2method.θ)
+    expl = minimum((stable_dt(t, decomp) for t in terms if !is_implicit(t)); init=Inf)
+    impl = method.θ >= 0.5 ? Inf :
+           minimum((stable_dt(t, decomp) for t in terms if is_implicit(t)); init=Inf) /
+           (1 - 2method.θ)
+    return min(expl, impl)
 end

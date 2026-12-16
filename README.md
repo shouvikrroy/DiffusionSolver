@@ -160,16 +160,42 @@ nonlinear terms such as κ(u) arrive, you raise `nonlinear_maxiter`; nothing els
 other through `TermContext.fields`, for example via `FieldCoupling(f, :other_field)`.
 `coupling_iterations > 1` adds block Gauss–Seidel sub-iterations within each step.
 
-### Where advection goes later
+## Advection
 
-Advection gets a new `Advection` term (upwind or TVD face fluxes). A plan is in the comment
-at the top of `terms.jl`. Two things will need attention when it is added:
-- **The operator becomes non-symmetric**, so CG no longer applies. `FieldProblem` already
-  rejects that combination, so a BiCGStab or GMRES solver needs to be added.
-- **Higher-order schemes need two ghost layers** (`SerialDecomposition(grid; ghost_width=2)`).
-  `fill_face!` currently fills only the first ghost layer, so it must be extended too.
+The `Advection` term adds transport by a given divergence-free (incompressible) velocity
+`a`, as the conservative flux `-∇·(a u)`. It is built in three phases; **Phase A is done**.
 
-In the FE version, this is where SUPG gets attached.
+```julia
+a    = (1.0, 0.5)                              # constant tuple, or a(x,t) -> NTuple{D}
+prob = FieldProblem(u, bcs, (Diffusion(0.1), Advection(a, Limited()), Source(f)))
+mp   = MultiPhysicsProblem(prob; integrator=BackwardEuler())   # implicit diffusion
+```
+
+**Phase A — explicit advection (done).** Face-flux finite-volume schemes, treated
+explicitly. With implicit diffusion a θ-step is then IMEX (**im**plicit diffusion,
+**ex**plicit advection): unconditionally stable in diffusion and limited only by the
+advective CFL `Δt · Σ_d |a_d|/h_d ≤ 1`, not by the diffusive `h²` limit. The operator `J`
+stays symmetric, so the existing CG is untouched.
+
+| scheme | order | property | ghost layers |
+|---|---|---|---|
+| `Upwind1()` | 1 | monotone, diffusive | 1 |
+| `Central2()` | 2 | oscillatory for cell Péclet > 2 | 1 |
+| `Limited()` | 2 | van Leer MUSCL, TVD (monotone) | 2 |
+
+Higher-order schemes need two ghost layers: build the decomposition with
+`SerialDecomposition(grid; ghost_width=2)` (the `FieldProblem` constructor checks this).
+`fill_face!` fills every ghost layer by extrapolating the BC's linear profile outward.
+
+**Phase B — implicit advection (next).** For steady convection–diffusion (where an explicit
+term would be absent from `J` and converge to the wrong fixed point) and for CFL-free
+transient, advection enters `J` via `jvp!`. The operator is then non-symmetric, so a
+**GMRES(m)** solver (restarted, CGS2 orthogonalisation, Jacobi preconditioning) is added
+and `FieldProblem` routes non-symmetric problems to it. GMRES is chosen over BiCGStab for
+robustness across the Péclet range (it minimises the residual and cannot break down).
+
+**Phase C — finite elements.** A Q1 Galerkin advection operator plus SUPG stabilisation
+(steady first, then the transient SUPG mass).
 
 ## Verification (all passing)
 
@@ -197,6 +223,13 @@ In the FE version, this is where SUPG gets attached.
 | Multigrid: R = Pᵀ/2^D, symmetric positive definite V-cycle | exact | pass |
 | MG-CG iterations independent of N (2D, 3D) | constant | 8 / 9 |
 | MG-CG vs Jacobi-CG solution; MMS order; transient conservation | – | pass |
+| Advection operator order, upwind / central (2D, 3D) | 1 / 2 | 1.00 / 2.00 |
+| Advection operator order, van Leer MUSCL (interior) | 2 | 2.00 |
+| Multi-layer ghost fill (2 layers, Dirichlet & Neumann) | exact | pass |
+| Upwind translation of a smooth bump (end-to-end) | 1 | ~1.0 |
+| Upwind / limited monotonicity (no new extrema, TVD) | – | pass |
+| IMEX CFL limit applied under implicit (BE) diffusion | – | warns |
+| Advection–diffusion steady state by IMEX marching | – | pass |
 
 ## Performance work (steps 1–2: GPU port and CG fusion)
 

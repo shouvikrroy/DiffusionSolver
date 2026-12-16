@@ -55,11 +55,18 @@ passes/iteration) with device-resident scalars; Q1 Galerkin FE (matches independ
 assembled M, K to 1e-12; second order; same accuracy as FV on the same grid); Q1 GPU
 slowdown fixed by computing element-matrix entries arithmetically (no run-time tuple
 indexing in kernels: it spills to local memory on GPUs); geometric multigrid
-preconditioner for FV (`CG(preconditioner=Multigrid())`, 8–9 iterations at any mesh size).
+preconditioner for FV (`CG(preconditioner=Multigrid())`, 8–9 iterations at any mesh size);
+explicit finite-volume advection (`Advection` term, `Upwind1`/`Central2`/`Limited` van Leer
+MUSCL; IMEX with implicit diffusion, CFL-limited; multi-layer ghost fill; is_implicit=false
+so CG stays valid) — this is Phase A of the advection plan.
 Not yet: Q1 GPU results; GPU timing of multigrid; Q1 multigrid (nodal transfers); red-black Gauss–Seidel
 smoother; MPI backend (`MPIDecomposition`, which Shouvik wants to write himself with
-guidance); Q2 elements; advection + SUPG (pending
-supervisors); comparison with the lab solver.
+guidance); Q2 elements; comparison with the lab solver.
+Advection roadmap: Phase A (explicit FV) done; Phase B = implicit advection + GMRES(m)
+(non-symmetric, restarted, CGS2, Jacobi precond; flips the FieldProblem symmetry gate);
+Phase C = Q1 Galerkin advection then SUPG (steady first, then the transient SUPG mass).
+Velocity is assumed divergence-free (incompressible). Phase A is intended for a project
+presentation.
 
 ## Git
 Remote: github.com/shouvikrroy/DiffusionSolver (private). Commit with clear messages and push

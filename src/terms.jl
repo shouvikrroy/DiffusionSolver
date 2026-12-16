@@ -27,22 +27,14 @@ on the host) are called inside kernels and must be GPU-compatible when running o
 Adding physics = adding a struct + these methods. Nothing else changes.
 
 ---------------------------------------------------------------------------------
-Future: Advection (where it plugs in)
+Advection (see the `Advection` term at the bottom of this file)
 ---------------------------------------------------------------------------------
-    struct Advection{V,S} <: AbstractTerm
-        velocity::V   # constant tuple, function (x,t)->tuple, or a named field
-                      # coming from another solver (e.g. a flow solver), read via ctx.fields
-        scheme::S     # Upwind1(), or a TVD/limited scheme (QUICK, van Leer, ...)
-    end
-  - rhs!: face fluxes  -(1/h) [ (a u)_{i+1/2} - (a u)_{i-1/2} ], face value from the scheme
-  - jvp!: same flux with the scheme's linearisation (exact for upwind)
-  - is_symmetric = false  -> CG is no longer valid; FieldProblem refuses the combination,
-    so a non-symmetric Krylov solver (BiCGStab/GMRES) has to be added in linear_solvers.jl
-  - required_ghost_width = 2 for higher-order schemes; build the decomposition with
-    `ghost_width=2` (fill_face! currently fills the first ghost layer only, so the BC
-    layer also needs extending for that case)
-  - stable_dt: CFL limit h / |a| when treated explicitly
-  (In the FE version this is where SUPG stabilisation would be attached.)
+Phase A (done): finite-volume `-∇·(a u)` with `Upwind1`/`Central2` face fluxes, treated
+EXPLICITLY. With implicit diffusion this is an IMEX θ-step (unconditionally stable in
+diffusion, CFL-limited in advection); `is_symmetric = false` so a future implicit
+treatment is routed away from CG.
+Phase B (next): implicit advection via `jvp!` + a non-symmetric Krylov solver (GMRES).
+Phase C: the Q1/SUPG finite-element form.
 =#
 
 abstract type AbstractTerm end
@@ -285,4 +277,145 @@ function rhs!(out::Field, term::FieldCoupling, u::Field, ctx::TermContext, t)
     arrays = map(s -> ctx.fields[s].data, term.sources)
     launch_interior!(coupling_kernel!, ctx.decomp, out.data, term.f, arrays, geometry(ctx.decomp), t)
     return out
+end
+
+# ----------------------------------------------------------------------------
+# Advection:  -∇·(a u)   (finite volume, conservative face fluxes)
+# ----------------------------------------------------------------------------
+
+#=
+Transport of u by a given velocity a(x, t), assumed divergence-free (∇·a = 0, i.e.
+incompressible), so the conservative form -∇·(a u) and the non-conservative -a·∇u agree.
+The flux through the face between cells I and I+e_d is  F = a_d(face)·u_face, with u_face
+reconstructed from the neighbouring cell values by `scheme`:
+
+    Upwind1   u_face = a_d ≥ 0 ? u_I : u_{I+e}        1st order, monotone,   1 ghost layer
+    Central2  u_face = (u_I + u_{I+e}) / 2            2nd order, oscillatory, 1 ghost layer
+    Limited   MUSCL reconstruction with the van Leer flux limiter:
+              2nd order where the solution is smooth, 1st order (monotone, no new extrema)
+              near steep gradients — TVD. Reads two cells upwind/downwind, so 2 ghost layers.
+
+The cell update is the flux divergence  out[I] -= Σ_d (F_{+,d} − F_{−,d}) / h_d. Because a
+shared face is evaluated from the same coordinate on both sides, the discrete flux is
+conservative (one cell's outflux is its neighbour's influx).
+
+Explicit treatment (`is_implicit = false`): advection enters only F(uⁿ), so with implicit
+diffusion the θ-step is IMEX. Its linearisation is non-symmetric, so an implicit treatment
+would need a non-symmetric Krylov solver; `is_symmetric = false` records this and
+`FieldProblem` refuses CG + an implicit non-symmetric term.
+=#
+
+abstract type AdvectionScheme end
+
+"First-order upwind: u_face is the upwind cell value. Monotone; one ghost layer."
+struct Upwind1 <: AdvectionScheme end
+
+"Second-order central: u_face = (u_I + u_{I+e})/2. Oscillatory for cell Péclet > 2; one ghost."
+struct Central2 <: AdvectionScheme end
+
+"MUSCL reconstruction with the van Leer limiter: 2nd order and TVD (monotone). Two ghosts."
+struct Limited <: AdvectionScheme end
+
+scheme_ghost_width(::Upwind1) = 1
+scheme_ghost_width(::Central2) = 1
+scheme_ghost_width(::Limited) = 2
+
+# Reconstructed value on the "+" face of cell at index I in direction e (the face between
+# I and I+e), given the face-normal velocity af. Each scheme reads only its own stencil
+# width, so the 1-ghost schemes never touch a second ghost layer. The "−" face of cell I is
+# the "+" face of cell I−e.
+@inline face_value_plus(::Upwind1, v, I, e, af) =
+    af >= zero(af) ? (@inbounds v[I]) : (@inbounds v[I+e])
+
+@inline face_value_plus(::Central2, v, I, e, af) = @inbounds (v[I] + v[I+e]) / 2
+
+# van Leer limited face increment: 0.5·φ(r)·Δ_down = a·b/(a+b) when the upwind and downwind
+# gradients a, b have the same sign, else 0 (clips to the upwind value, no new extremum).
+@inline _vanleer(a, b) = (s = a * b; s > zero(s) ? s / (a + b) : zero(s))
+
+@inline function face_value_plus(::Limited, v, I, e, af)
+    @inbounds vL = v[I]
+    @inbounds vR = v[I+e]
+    if af >= zero(af)                                  # upwind cell is I
+        @inbounds return vL + _vanleer(vL - v[I-e], vR - vL)
+    else                                               # upwind cell is I+e
+        @inbounds return vR - _vanleer(v[I+2e] - vR, vR - vL)
+    end
+end
+
+"""
+    Advection(velocity, scheme=Upwind1())
+
+Advection term `-∇·(a u)` for a divergence-free velocity `a`. `velocity` is a constant
+`NTuple{D}` or a function `a(x, t) -> NTuple{D}` (GPU-compatible on GPU backends). `scheme`
+is `Upwind1()`, `Central2()` or `Limited()`. Treated explicitly (IMEX with implicit diffusion).
+"""
+struct Advection{V,S<:AdvectionScheme} <: AbstractTerm
+    velocity::V
+    scheme::S
+end
+
+Advection(velocity) = Advection(velocity, Upwind1())
+
+is_implicit(::Advection) = false
+is_symmetric(::Advection) = false
+required_ghost_width(t::Advection) = scheme_ghost_width(t.scheme)
+
+@inline evalvel(a::NTuple, x, t) = a
+@inline evalvel(a::Function, x, t) = a(x, t)
+
+"Face-normal velocity component `a_dim` at face (`dim`, `side`) of cell `I`."
+@inline function face_velocity(a, geom, I, dim, side, t, ::Type{T}) where {T}
+    x = face_center(geom, I, dim, side)
+    return T(evalvel(a, x, t)[dim])
+end
+
+"Σ_d (F_{+,d} − F_{−,d}) / h_d = discrete ∇·(a u) at cell I; the rhs contribution is −this."
+@inline function divergence_cell(v::AbstractArray{T,D}, a, geom, invh, scheme, I, t) where {T,D}
+    acc = zero(T)
+    for d in 1:D
+        e = unit(Val(D), d)
+        ap = face_velocity(a, geom, I, d, 2, t, T)     # "+" face: between I and I+e
+        am = face_velocity(a, geom, I, d, 1, t, T)     # "−" face: between I−e and I
+        Fp = ap * face_value_plus(scheme, v, I, e, ap)
+        Fm = am * face_value_plus(scheme, v, I - e, e, am)
+        acc += (Fp - Fm) * invh[d]
+    end
+    return acc
+end
+
+inv_h(decomp::AbstractDecomposition{D}) where {D} =
+    ntuple(d -> inv(global_grid(decomp).h[d]), Val(D))
+
+@kernel function advection_kernel!(out, @Const(v), a, geom, invh, scheme, t, offset)
+    I = @index(Global, Cartesian) + offset
+    @inbounds out[I] -= divergence_cell(v, a, geom, invh, scheme, I, t)
+end
+
+function rhs!(out::Field, term::Advection, u::Field, ctx::TermContext, t)
+    launch_interior!(advection_kernel!, ctx.decomp, out.data, u.data, term.velocity,
+                     geometry(ctx.decomp), inv_h(ctx.decomp), term.scheme, t)
+    return out
+end
+
+# peak |a_d| over the domain (host; evaluated at t = 0 for a time-dependent velocity)
+@inline max_speed(a::NTuple{D}, decomp::AbstractDecomposition{D}) where {D} =
+    ntuple(d -> abs(eltype(decomp)(a[d])), Val(D))
+
+function max_speed(a, decomp::AbstractDecomposition{D}) where {D}
+    T = eltype(decomp)
+    m = ntuple(_ -> zero(T), Val(D))
+    for I in interior_indices(decomp)
+        aI = a(cell_center(decomp, I), zero(T))
+        m = ntuple(d -> max(m[d], abs(T(aI[d]))), Val(D))
+    end
+    return ntuple(d -> global_max(decomp, m[d]), Val(D))
+end
+
+"CFL limit for explicit advection:  Δt · Σ_d |a_d| / h_d ≤ 1."
+function stable_dt(term::Advection, decomp::AbstractDecomposition{D}) where {D}
+    h = global_grid(decomp).h
+    amax = max_speed(term.velocity, decomp)
+    s = sum(d -> amax[d] / h[d], 1:D)
+    return s > 0 ? inv(s) : Inf
 end
