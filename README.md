@@ -212,9 +212,9 @@ the nonlinear `Limited` flux uses the upwind Jacobian as a deferred correction (
 `Advection(a, Galerkin())` and `Advection(a, SUPG(κ))` — built node-centrically like K and M,
 non-symmetric so solved with GMRES. Unstabilised Galerkin oscillates for cell Péclet > 2 (it
 reproduces the MECE E6106 HW2 Pe = 20 reference, `min u = −3.2787`); SUPG is nodally exact in
-1D at any mesh. Steady and constant-velocity, 1D/2D (3D untested); the source-term SUPG load
-(for `f ≠ 0`) and the transient SUPG mass are the remaining Phase C work. See
-`docs/phase_c_supg_spec.md`.
+1D at any mesh, and second order in a 2D MMS (`Advection(a, SUPG(κ; source=f))` includes the
+consistency load `∫τ(a·∇φ)f`). Steady and constant-velocity, 1D/2D (3D untested); the
+transient SUPG mass is the remaining Phase C work. See `docs/phase_c_supg_spec.md`.
 
 ## Verification (all passing)
 
@@ -260,6 +260,7 @@ reproduces the MECE E6106 HW2 Pe = 20 reference, `min u = −3.2787`); SUPG is n
 | Q1 Galerkin HW2 Pe=20: reproduces the Galerkin oscillation (min u) | −3.2787 (FEniCSx) | −3.2787 |
 | Q1 SUPG stabilised operator (C+S) vs independent assembly (1D, 2D) | exact | agree to 1e-12 |
 | Q1 SUPG nodal exactness, 1D Pe=20, every mesh (cures oscillation) | machine precision | < 1e-10 |
+| Q1 SUPG steady 2D MMS (with consistency source load) | 2 | 1.97 → 2.00 |
 
 ## Performance work (steps 1–2: GPU port and CG fusion)
 

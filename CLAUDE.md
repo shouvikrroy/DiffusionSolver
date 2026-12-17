@@ -73,9 +73,9 @@ Phase C (Q1 FE advection): steady Galerkin + SUPG done — `Advection(a, Galerki
 `Advection(a, SUPG(κ))` FE schemes (constant velocity, 1D/2D, 3D untested); C and C+S match
 independent assembly to 1e-12/1e-16; Galerkin reproduces the HW2 Pe=20 oscillation
 (min u = −3.2787 vs the course's FEniCSx reference), SUPG is nodally exact in 1D at any mesh
-with optimal τ; solved with GMRES. Still to do in Phase C: the source-term SUPG load (needed
-for consistency / 2nd-order MMS when f≠0), a 2D steady MMS convergence test, and the
-transient SUPG mass. Spec: `docs/phase_c_supg_spec.md`. The project (course MECE E6106) is
+with optimal τ; solved with GMRES. SUPG source load done (`SUPG(κ; source=f)` adds the
+consistency term `∫τ(a·∇φ)f`), 2D steady MMS is 2nd order. Still to do in Phase C: the
+transient SUPG mass (and 3D). Spec: `docs/phase_c_supg_spec.md`. The project (course MECE E6106) is
 this FE advection-diffusion with SUPG, validated against the FEniCSx HW2 case; the custom
 solver is the accepted programming component.
 Velocity is assumed divergence-free (incompressible). Phase A is intended for a project

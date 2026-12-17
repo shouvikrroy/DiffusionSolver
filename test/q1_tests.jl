@@ -259,6 +259,29 @@ end
     end
 end
 
+@testset "Q1 SUPG steady 2D MMS: second-order convergence (advection-diffusion)" begin
+    # Manufactured u = sin(πx)sin(πy) on the unit square, a·∇u − κΔu = f with the matching f.
+    # SUPG with the consistency source load keeps full 2nd order in the diffusion-resolved
+    # regime (Pe^h < 2); without the load it would lose order (verified separately). This is
+    # also the "different geometry" step: 1D line → 2D square, triangle-P1 (FEniCS) → quad-Q1.
+    a = (1.0, 0.5); κ = 0.1                                 # global Péclet ≈ 11
+    uex = x -> sinpi(x[1]) * sinpi(x[2])
+    adg = x -> a[1] * π * cospi(x[1]) * sinpi(x[2]) + a[2] * π * sinpi(x[1]) * cospi(x[2])
+    f = x -> adg(x) + 2κ * π^2 * uex(x)
+    Ns = (16, 32, 64)
+    errs = Float64[]
+    for N in Ns
+        sp = Q1Space(unit_grid(2, N)); u = Field(:u, sp)
+        terms = (Diffusion(κ), Advection(a, SUPG(κ; source=(x, t) -> f(x)); implicit=true),
+                 Source((x, t) -> f(x)))
+        solve_steady!(MultiPhysicsProblem(FieldProblem(u, uniform_bcs(2, Dirichlet(0.0)), terms;
+                                                       linsolver=GMRES(rtol=1e-12, restart=60))))
+        push!(errs, error_norms(u, uex).L2)
+    end
+    report("Q1 SUPG 2D MMS (a=$a, κ=$κ)", Ns, errs)
+    @test minimum(orders(errs)) > 1.9
+end
+
 @testset "Q1 operator symmetry and diagonal ($(D)D, mass=$mass)" for D in (2, 3), mass in (:consistent, :lumped)
     sp = Q1Space(unit_grid(D, D == 2 ? 6 : 4); mass=mass)
     bcs = BoundaryConditions(((d == 1 ? (Dirichlet(0.0), Neumann(0.0)) : (Neumann(0.0), Dirichlet(0.0))) for d in 1:D)...)

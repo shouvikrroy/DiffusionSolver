@@ -161,4 +161,34 @@ All of the following must pass and ship **with** the feature. `Pkg.test()` must 
 - Variable κ or Q2 elements in the SUPG residual (the §2 element-residual simplification
   assumes constant κ and Q1).
 - Non-rectangular / unstructured geometry (the solver is Cartesian by design; the HW2
-  reference is a box, so this does not arise).
+  reference is a box, so this does not arise). **Planned as future work — see §8.**
+
+## 8. Future work: non-rectangular / "odd" geometry
+
+Recorded intent (2026-12-17): extend the solver to handle non-rectangular / complex domains
+(L-shapes, channels with obstacles, curved boundaries — anything beyond an axis-aligned box),
+so that the FE and SUPG machinery can run on the kind of meshes a FEniCS/Gmsh workflow
+produces. This is a deliberate, sizeable future effort, **not** part of the current steady
+Phase C, and it does not block the course project (whose reference cases are all boxes).
+
+Why it is a real step (today the mesh is *implicit*: elements are grid cells, nodes are their
+corners, no connectivity stored — see README "The mesh is implicit"). Odd geometry needs,
+roughly:
+
+- **An explicit mesh**: node coordinates, element→node connectivity, boundary-facet tags,
+  read from a mesh file (e.g. Gmsh `.msh`) or generated. A new decomposition/space type
+  (say `UnstructuredQ1Space`) implementing the same `AbstractDecomposition` interface as
+  `Q1Space`, so terms, BCs, integrators and solvers stay unchanged.
+- **Per-element geometry**: an isoparametric map with a per-element Jacobian and quadrature,
+  replacing the single analytic reference element. Element matrices (K, M, C, S) become
+  quadrature loops over mapped gradients instead of the closed-form tensor-product entries.
+- **Assembly without the node-centric shortcut**: with an unstructured connectivity the
+  "gather 2^D surrounding elements" trick no longer applies; use element loops with graph
+  colouring or atomics for a race-free GPU scatter.
+- **Boundary conditions on tagged facets** rather than the six faces of a box; SUPG τ from a
+  real per-element length (e.g. streamwise element size from the mapped geometry).
+- **Verification**: re-run MMS on a non-trivial domain and compare against FEniCS on the same
+  mesh.
+
+Design principle to preserve: keep all of this behind the existing decomposition/space
+interface so the physics terms (including the Phase C advection + SUPG) are reused verbatim.

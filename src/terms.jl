@@ -343,13 +343,15 @@ parameter `τ = (h/2|a|)(coth Pe^h − 1/Pe^h)`, `Pe^h = |a|h/(2κ)`. In 1D line
 gives the nodally exact solution. `κ` is the physical diffusivity, needed to form τ (pass the
 same value as the `Diffusion` term). The element-interior strong-form diffusion residual
 `−∇·(κ∇u)` vanishes for Q1 with constant κ, so the stabilisation reduces to the streamline
-term. See `docs/phase_c_supg_spec.md`. Currently constant velocity; steady only; source-term
-SUPG load (needed for consistency when f≠0) is added in the next step.
+term. See `docs/phase_c_supg_spec.md`. Currently constant velocity, steady only. Pass the
+source as `SUPG(κ; source=f)` with `f(x,t)` (the same f as the `Source` term) so the SUPG
+consistency load `∫τ(a·∇φ_i)f` is included — needed to keep optimal order when `f ≠ 0`.
 """
-struct SUPG{T} <: AdvectionScheme
+struct SUPG{T,F} <: AdvectionScheme
     κ::T
+    source::F        # f(x,t) for the SUPG load ∫τ(a·∇φ)f, or `nothing` when f = 0
 end
-SUPG(κ::Real) = SUPG{typeof(float(κ))}(float(κ))
+SUPG(κ::Real; source=nothing) = SUPG{typeof(float(κ)),typeof(source)}(float(κ), source)
 scheme_ghost_width(::SUPG) = 1
 
 # Reconstructed value on the "+" face of cell at index I in direction e (the face between

@@ -673,12 +673,43 @@ end
 @inline _supg_tau(::Galerkin, avel, h, ::Type{T}) where {T} = zero(T)
 @inline _supg_tau(s::SUPG, avel, h, ::Type{T}) where {T} = q1_supg_tau(avel, h, T(s.κ))
 
-# F += −(C + S) u  (S = 0 for Galerkin)
+# SUPG consistency load:  F_i += Σ_{E∋i} Σ_b τ [∫_E (a·∇φ_i) φ_b] f(x_b)
+#   = τ Σ_b Ce[b, a_i] f(x_b)  (f interpolated at the nodes). No-op for Galerkin / f = 0.
+@kernel function q1_supg_load_kernel!(out::AbstractArray{T,D}, f, avel, τ, geom, q, t, dirflags, offset) where {T,D}
+    I = @index(Global, Cartesian) + offset
+    k = node_index(I, q.ng)
+    if !is_dirichlet_node(k, q.N, dirflags)
+        NC = 1 << D
+        acc = zero(T)
+        for s in 0:NC-1
+            E = ntuple(d -> k[d] - 1 + ((s >> (d - 1)) & 1), Val(D))
+            if inside_element(E, q.N)
+                a = (NC - 1) - s                    # local corner of node i = k
+                for b in 0:NC-1
+                    J = CartesianIndex(ntuple(d -> I[d] - ((a >> (d - 1)) & 1) + ((b >> (d - 1)) & 1), Val(D)))
+                    acc += q1_advection_entry(b, a, q.h, avel) * T(evalsource(f, cell_center(geom, J), t))
+                end
+            end
+        end
+        @inbounds out[I] += τ * acc
+    end
+end
+
+@inline add_supg_load!(out::Field, ::Galerkin, avel, τ, ctx::Q1Context, t) = out
+@inline add_supg_load!(out::Field, ::SUPG{<:Any,Nothing}, avel, τ, ctx::Q1Context, t) = out
+function add_supg_load!(out::Field, s::SUPG, avel, τ, ctx::Q1Context, t)
+    launch_interior!(q1_supg_load_kernel!, ctx.decomp, out.data, s.source, avel, τ,
+                     geometry(ctx.decomp), q1_data(ctx.decomp), t, dirichlet_flags(ctx.bcs))
+    return out
+end
+
+# F += −(C + S) u + (SUPG consistency load)   (S and load are 0 for Galerkin)
 function rhs!(out::Field, term::Advection{V,S}, u::Field, ctx::Q1Context, t) where {V,S<:Union{Galerkin,SUPG}}
     T = eltype(out)
     avel = _q1_velocity(term.velocity, T)
     τ = _supg_tau(term.scheme, avel, q1_data(ctx.decomp).h, T)
     q1_advection_apply!(out, u, avel, τ, -one(T), true, ctx)
+    add_supg_load!(out, term.scheme, avel, τ, ctx, t)
     return out
 end
 
