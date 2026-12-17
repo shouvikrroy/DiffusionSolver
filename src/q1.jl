@@ -546,6 +546,126 @@ function rhs!(out::Field, term::FieldCoupling, u::Field, ctx::Q1Context, t)
 end
 
 # ----------------------------------------------------------------------------
+# Galerkin advection:  C_ij = ∫ φ_i (a·∇φ_j) dΩ   (non-symmetric; solved with GMRES)
+# ----------------------------------------------------------------------------
+#=
+The advection matrix for a constant, divergence-free velocity a, built node-centrically like
+K and M. Each element contributes  Ce[a,b] = ∫_E φ_a (a·∇φ_b), a tensor product of 1D factors
+(like q1_reference): the 1D gradient–mass matrix G (entries ±1/2, independent of h) in the
+advected direction, the 1D consistent mass in the others.  C is non-symmetric, so a problem
+with this term uses GMRES (is_symmetric(::Advection) = false already routes it there).
+Phase C — steady only, constant velocity; SUPG stabilisation is added on top (see
+docs/phase_c_supg_spec.md).
+=#
+
+"""
+    q1_advection_entry(a, b, h, avel) -> Ce[a,b]
+
+Element advection entry `∫_E φ_a (avel·∇φ_b)` for bit-encoded corners `a, b` (bit d−1 is
+direction d, as in `q1_entries`), computed arithmetically — no run-time tuple table, which
+would spill to local memory on GPUs:
+    Ce[a,b] = Σ_d avel[d] · G_d · Π_{e≠d} m_e,   G_d = (b_d==1 ? +1 : −1)/2,
+    m_e = h_e (2 if a_e==b_e else 1)/6 = the 1D consistent-mass factor.
+G is the 1D gradient–mass factor ∫ N_i dN_j/dx·dx, which is ±1/2 (independent of h and a_d).
+"""
+@inline function q1_advection_entry(a::Int, b::Int, h::NTuple{D,T}, avel::NTuple{D,T}) where {D,T}
+    m = ntuple(e -> h[e] * ((((a >> (e - 1)) & 1) == ((b >> (e - 1)) & 1)) ? T(2) : one(T)) / 6, Val(D))
+    Mall = prod(m)
+    return sum(ntuple(d -> avel[d] * ((((b >> (d - 1)) & 1) == 1) ? one(T) : -one(T)) / 2 * (Mall / m[d]), Val(D)))
+end
+
+# (C v)_k = Σ_{E∋k} Σ_b Ce[a_E,b] v[node(E,b)];  out = base + cC·(C v).
+# Dirichlet node: identity row (out = v) when not accumulating, untouched otherwise — as in q1_kernel!.
+@kernel function q1_advection_kernel!(out::AbstractArray{T,D}, @Const(v), avel, q, cC, accumulate,
+                                      dirflags, offset) where {T,D}
+    I = @index(Global, Cartesian) + offset
+    k = node_index(I, q.ng)
+    if is_dirichlet_node(k, q.N, dirflags)
+        if !accumulate
+            @inbounds out[I] = v[I]
+        end
+    else
+        NC = 1 << D
+        acc = zero(T)
+        for s in 0:NC-1
+            E = ntuple(d -> k[d] - 1 + ((s >> (d - 1)) & 1), Val(D))
+            if inside_element(E, q.N)
+                a = (NC - 1) - s                    # local corner of node k in element E
+                for b in 0:NC-1
+                    J = CartesianIndex(ntuple(d -> I[d] - ((a >> (d - 1)) & 1) + ((b >> (d - 1)) & 1), Val(D)))
+                    @inbounds acc += q1_advection_entry(a, b, q.h, avel) * v[J]
+                end
+            end
+        end
+        base = accumulate ? (@inbounds out[I]) : zero(T)
+        @inbounds out[I] = base + cC * acc
+    end
+end
+
+# Velocity for the FE advection path: a constant NTuple, converted to the field eltype (a
+# Float64 velocity in a Float32 kernel would silently promote everything to slow FP64).
+@inline _q1_velocity(a::Tuple, ::Type{T}) where {T} = map(x -> T(x), a)
+_q1_velocity(::Any, ::Type) =
+    throw(ArgumentError("Q1 (finite-element) advection needs a constant NTuple velocity; " *
+                        "a functional velocity is not yet supported (see docs/phase_c_supg_spec.md)."))
+
+"out = base + cC·(C v) on free nodes; base = out when accumulating, else 0."
+function q1_advection_apply!(out::Field{D}, v::Field{D}, avel, cC, accumulate::Bool, ctx::Q1Context) where {D}
+    launch_interior!(q1_advection_kernel!, ctx.decomp, out.data, v.data, avel, q1_data(ctx.decomp),
+                     cC, accumulate, dirichlet_flags(ctx.bcs))
+    return out
+end
+
+# F += −C u
+function rhs!(out::Field, term::Advection{V,Galerkin}, u::Field, ctx::Q1Context, t) where {V}
+    T = eltype(out)
+    q1_advection_apply!(out, u, _q1_velocity(term.velocity, T), -one(T), true, ctx)
+    return out
+end
+
+# Implicit treatment: the advection operator joins J = αM − βL with L = −C, so
+#   out = (accumulate ? out : 0) + c1·(M v) + scale·(L v) = … + c1·(M v) − scale·(C v).
+# For a steady solve α = c1 = 0, so only the −scale·(C v) part runs; the mass branch is for a
+# transient θ-step (out of scope now, but kept correct). This term is non-symmetric ⇒ GMRES.
+function jvp!(out::Field, term::Advection{V,Galerkin}, v::Field, ctx::Q1Context, scale, c1, accumulate) where {V}
+    T = eltype(out)
+    avel = _q1_velocity(term.velocity, T)
+    if iszero(c1)
+        q1_advection_apply!(out, v, avel, T(-scale), accumulate, ctx)
+    else
+        q1_apply!(out, v, zero(T), T(c1), zero(T), accumulate, ctx)   # base + c1·(M v), Dirichlet identity
+        q1_advection_apply!(out, v, avel, T(-scale), true, ctx)        # += −scale·(C v) on free nodes
+    end
+    return out
+end
+
+# diag(L_adv) = −C_kk = −Σ_{E∋k} Ce[a_E,a_E]. For constant velocity this is ~0 at symmetric
+# interior nodes (the Galerkin advection diagonal cancels), but boundary-adjacent nodes differ.
+@kernel function q1_advection_diag_kernel!(dg::AbstractArray{T,D}, avel, q, dirflags, offset) where {T,D}
+    I = @index(Global, Cartesian) + offset
+    k = node_index(I, q.ng)
+    if !is_dirichlet_node(k, q.N, dirflags)
+        acc = zero(T)
+        NC = 1 << D
+        for s in 0:NC-1
+            E = ntuple(d -> k[d] - 1 + ((s >> (d - 1)) & 1), Val(D))
+            if inside_element(E, q.N)
+                a = (NC - 1) - s
+                acc += q1_advection_entry(a, a, q.h, avel)
+            end
+        end
+        @inbounds dg[I] -= acc
+    end
+end
+
+function add_diagonal!(dg::Field, term::Advection{V,Galerkin}, ctx::Q1Context) where {V}
+    T = eltype(dg)
+    launch_interior!(q1_advection_diag_kernel!, ctx.decomp, dg.data, _q1_velocity(term.velocity, T),
+                     q1_data(ctx.decomp), dirichlet_flags(ctx.bcs))
+    return dg
+end
+
+# ----------------------------------------------------------------------------
 # Integrals and errors with nodal (lumped-mass) weights:  ∫ u ≈ Σ_k m_k u_k = 1ᵀ M u
 # ----------------------------------------------------------------------------
 

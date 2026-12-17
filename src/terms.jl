@@ -321,6 +321,18 @@ scheme_ghost_width(::Upwind1) = 1
 scheme_ghost_width(::Central2) = 1
 scheme_ghost_width(::Limited) = 2
 
+"""
+    Galerkin()
+
+Finite-element advection scheme for a `Q1Space`: the standard Galerkin weak form of the
+advection operator, `C_ij = ∫ φ_i (a·∇φ_j) dΩ`. Unlike the finite-volume face schemes above,
+it is used with a `Q1Space` (its methods live in `q1.jl`). It is non-symmetric (→ GMRES) and
+oscillates for cell Péclet > 2, exactly as `Central2` does in finite volume; the SUPG scheme
+(Phase C) stabilises it. See `docs/phase_c_supg_spec.md`.
+"""
+struct Galerkin <: AdvectionScheme end
+scheme_ghost_width(::Galerkin) = 1
+
 # Reconstructed value on the "+" face of cell at index I in direction e (the face between
 # I and I+e), given the face-normal velocity af. Each scheme reads only its own stencil
 # width, so the 1-ghost schemes never touch a second ghost layer. The "−" face of cell I is

@@ -35,6 +35,50 @@ function assemble_q1_2d(N, κ)
     return sparse(Iv, Jv, Mv, n1^2, n1^2), sparse(Iv, Jv, Kv, n1^2, n1^2)
 end
 
+"""
+Independent reference for the Q1 advection matrix C_ij = ∫ φ_i (a·∇φ_j) in 1D, a constant
+velocity `a`, assembled with 2-point Gauss quadrature and linear shape functions.
+"""
+function assemble_q1_adv_1d(N, a)
+    h = 1 / N; n1 = N + 1
+    ξ = (-1 / sqrt(3), 1 / sqrt(3))
+    φ(p, x) = p == 0 ? (1 - x) / 2 : (1 + x) / 2
+    dφ(p) = p == 0 ? -0.5 : 0.5
+    Iv = Int[]; Jv = Int[]; Cv = Float64[]
+    for e in 0:N-1, ai in 0:1, bi in 0:1
+        c = 0.0
+        for qx in ξ
+            c += (h / 2) * φ(ai, qx) * (a * dφ(bi) * 2 / h)   # weight 1, Jacobian h/2
+        end
+        push!(Iv, e + ai + 1); push!(Jv, e + bi + 1); push!(Cv, c)
+    end
+    return sparse(Iv, Jv, Cv, n1, n1)
+end
+
+"Independent reference for the 2D Q1 advection matrix, constant velocity `avel = (ax, ay)`."
+function assemble_q1_adv_2d(N, avel)
+    ax, ay = avel
+    h = 1 / N; n1 = N + 1
+    gid(i, j) = i + 1 + j * n1
+    ξ = (-1 / sqrt(3), 1 / sqrt(3))
+    φ1(p, x) = p == 0 ? (1 - x) / 2 : (1 + x) / 2
+    dφ1(p) = p == 0 ? -0.5 : 0.5
+    Iv = Int[]; Jv = Int[]; Cv = Float64[]
+    for ey in 0:N-1, ex in 0:N-1, ai in 0:3, bi in 0:3
+        a = (ai & 1, ai >> 1); b = (bi & 1, bi >> 1)
+        c = 0.0
+        for qx in ξ, qy in ξ
+            w = (h / 2)^2
+            φa = φ1(a[1], qx) * φ1(a[2], qy)
+            gbx = dφ1(b[1]) * (2 / h) * φ1(b[2], qy)
+            gby = φ1(b[1], qx) * dφ1(b[2]) * (2 / h)
+            c += w * φa * (ax * gbx + ay * gby)
+        end
+        push!(Iv, gid(ex + a[1], ey + a[2])); push!(Jv, gid(ex + b[1], ey + b[2])); push!(Cv, c)
+    end
+    return sparse(Iv, Jv, Cv, n1^2, n1^2)
+end
+
 function q1_steady_errors(D, Ns, uex, f, bcs; κ=1.0, k=0.0, mass=:consistent)
     errs = Float64[]
     for N in Ns
@@ -69,6 +113,63 @@ end
     @test vec(host_interior(mv))[vec(free)] ≈ (M*vv)[vec(free)] rtol = 1e-12
     Fv = Field(:Fv, sp); fill!(Fv.data, 0); rhs!(Fv, Diffusion(κ), v, ctx, 0.0)
     @test vec(host_interior(Fv))[vec(free)] ≈ -(K*vv)[vec(free)] rtol = 1e-12
+end
+
+@testset "Q1 Galerkin advection operator matches independent assembly" begin
+    # The advection term's rhs! adds −C u; compare against an independently assembled C on
+    # the free (non-Dirichlet) nodes, exactly as the diffusion stiffness check above.
+    # --- 1D ---
+    let N = 9, a = 1.3
+        C = assemble_q1_adv_1d(N, a)
+        sp = Q1Space(unit_grid(1, N))
+        bcs = BoundaryConditions((Dirichlet(0.0), Dirichlet(0.0)))
+        ctx = TermContext(sp, bcs, Dict{Symbol,Any}())
+        v = Field(:v, sp); Fv = Field(:Fv, sp)
+        interior(v) .= randn(N + 1)
+        fill!(Fv.data, 0); rhs!(Fv, Advection((a,), Galerkin()), v, ctx, 0.0)
+        vv = vec(host_interior(v))
+        free = [!(i == 0 || i == N) for i in 0:N]
+        @test vec(host_interior(Fv))[free] ≈ (-(C * vv))[free] rtol = 1e-12
+    end
+    # --- 2D ---
+    let N = 7, avel = (0.9, -1.4)
+        C = assemble_q1_adv_2d(N, avel)
+        sp = Q1Space(unit_grid(2, N))
+        bcs = BoundaryConditions((Dirichlet(0.0), Dirichlet(0.0)), (Dirichlet(0.0), Dirichlet(0.0)))
+        ctx = TermContext(sp, bcs, Dict{Symbol,Any}())
+        v = Field(:v, sp); Fv = Field(:Fv, sp)
+        interior(v) .= randn(N + 1, N + 1)
+        fill!(Fv.data, 0); rhs!(Fv, Advection(avel, Galerkin()), v, ctx, 0.0)
+        vv = vec(host_interior(v))
+        free = vec([!(i == 0 || i == N || j == 0 || j == N) for i in 0:N, j in 0:N])
+        @test vec(host_interior(Fv))[free] ≈ (-(C * vv))[free] rtol = 1e-12
+    end
+end
+
+@testset "Q1 Galerkin advection: HW2 Pe=20 Galerkin oscillation (vs FEniCSx reference)" begin
+    # Steady 1D advection-diffusion  a u_x = κ u_xx,  a=1, κ=0.05 (global Péclet 20),
+    # u(0)=0, u(1)=10 — MECE E6106 HW2 Problem 2. Unstabilised Galerkin oscillates when the
+    # cell Péclet Pe^h = a h/κ > 2; SUPG (next) cures it. Solved with GMRES (non-symmetric).
+    a = 1.0; κ = 0.05
+    uexact(x) = 10 * (exp(20x) - 1) / (exp(20) - 1)
+    function solve_hw2(N)
+        sp = Q1Space(unit_grid(1, N))
+        u = Field(:u, sp)
+        bcs = BoundaryConditions((Dirichlet(0.0), Dirichlet(10.0)))
+        terms = (Diffusion(κ), Advection((a,), Galerkin(); implicit=true))
+        solve_steady!(MultiPhysicsProblem(FieldProblem(u, bcs, terms;
+                                                       linsolver=GMRES(rtol=1e-12, restart=60))))
+        return host_interior(u)
+    end
+    # Coarse grid, cell Péclet 4 > 2: Galerkin oscillates and undershoots below 0.
+    uc = solve_hw2(5)
+    @test count(diff(uc) .< -1e-9) ≥ 1                 # non-monotone (oscillation)
+    @test minimum(uc) ≈ -3.2787 atol = 1e-3            # matches the HW2 FEniCSx/JAX value exactly
+    # Fine grid, cell Péclet 0.5 < 2: monotone and converging to the exact solution.
+    N = 40; uf = solve_hw2(N); xs = range(0, 1; length=N + 1)
+    @test count(diff(uf) .< -1e-9) == 0                # monotone, no spurious wiggles
+    @test minimum(uf) ≥ -1e-8
+    @test maximum(abs.(uf .- uexact.(xs))) < 0.1       # 2nd-order Galerkin, converging
 end
 
 @testset "Q1 operator symmetry and diagonal ($(D)D, mass=$mass)" for D in (2, 3), mass in (:consistent, :lumped)
