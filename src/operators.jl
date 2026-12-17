@@ -50,11 +50,18 @@ function finish_diagonal!(dg::Field, α, β, ctx::TermContext)
     return dg
 end
 
-function evaluate_rhs!(out::Field, u::Field, terms::Tuple, ctx::TermContext, t)
+"""
+    evaluate_rhs!(out, u, terms, ctx, t; include=nothing)
+
+`out .= Σ_k rhs!(term_k)` on owned cells. With `include` (a predicate on a term) only the
+terms for which it is true are summed — used by the θ-method to split forward-Euler-lagged
+explicit terms from the θ-weighted ones.
+"""
+function evaluate_rhs!(out::Field, u::Field, terms::Tuple, ctx::TermContext, t; include=nothing)
     fill_ghosts!(u, ctx.bcs, t)
     fill!(out.data, 0)
     for term in terms
-        rhs!(out, term, u, ctx, t)
+        (include === nothing || include(term)) && rhs!(out, term, u, ctx, t)
     end
     return out
 end

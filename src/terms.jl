@@ -60,6 +60,11 @@ is_implicit(::AbstractTerm) = false
 is_symmetric(::AbstractTerm) = true
 required_ghost_width(::AbstractTerm) = 1
 stable_dt(::AbstractTerm, ::AbstractDecomposition) = Inf
+# Should an explicit term be advanced forward-Euler (frozen at tⁿ), rather than θ-weighted
+# across tⁿ/tⁿ⁺¹? True for an explicit, solution-dependent term (explicit advection): the
+# IMEX split lags it entirely to the old time. False (default) for forcing that is correct at
+# both time levels (a time-dependent Source stays θ-weighted, so Crank–Nicolson keeps order 2).
+lag_explicit(::AbstractTerm) = false
 
 @inline _base(out, I, v, c1, accumulate) =
     @inbounds((accumulate ? out[I] : zero(eltype(out))) + c1 * v[I])
@@ -402,6 +407,7 @@ Advection(velocity, scheme::AdvectionScheme=Upwind1(); implicit::Bool=false) =
 is_implicit(t::Advection) = t.implicit
 is_symmetric(::Advection) = false
 required_ghost_width(t::Advection) = scheme_ghost_width(t.scheme)
+lag_explicit(t::Advection) = !t.implicit    # explicit advection: forward-Euler at tⁿ
 
 @inline evalvel(a::NTuple, x, t) = a
 @inline evalvel(a::Function, x, t) = a(x, t)

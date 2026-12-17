@@ -26,6 +26,7 @@ mutable struct FieldProblem{F<:Field,B<:BoundaryConditions,Tm<:Tuple,LS<:Abstrac
     # work arrays
     un::F
     f_old::F
+    f_exp::F
     f_new::F
     b0::F
     res::F
@@ -54,8 +55,8 @@ function FieldProblem(u::Field{D}, bcs::BoundaryConditions{D}, terms::Tuple;
     end
     mk(s) = similar(u, s)
     return FieldProblem(u, bcs, terms, linsolver, Int(nonlinear_maxiter), Float64(nonlinear_rtol),
-                        mk(:un), mk(:f_old), mk(:f_new), mk(:b0), mk(:res), mk(:δ), mk(:tmp), mk(:prev),
-                        workspace(linsolver, u), SolveStats(0, 0.0, true))
+                        mk(:un), mk(:f_old), mk(:f_exp), mk(:f_new), mk(:b0), mk(:res), mk(:δ), mk(:tmp),
+                        mk(:prev), workspace(linsolver, u), SolveStats(0, 0.0, true))
 end
 
 Base.nameof(fp::FieldProblem) = fp.u.name
@@ -100,16 +101,23 @@ field(mp::MultiPhysicsProblem, name::Symbol) = mp.fields[name]::Field
 
 context(fp::FieldProblem, mp::MultiPhysicsProblem) = TermContext(fp.u.decomp, fp.bcs, mp.fields)
 
+_not_lagged(term) = !lag_explicit(term)
+_has_lagged(terms::Tuple) = any(lag_explicit, terms)
+
 """
 Newton loop on R(w) = α M w - β F(w, t) - b0 with J = α M - β F'  (M = I for finite volume).
+
+`include` restricts the residual's F to the terms it accepts; the θ-method passes it so the
+new-time residual carries only the terms that are θ-weighted (implicit + θ-weighted explicit),
+while forward-Euler-lagged explicit terms (explicit advection) are held in b0 at the old time.
 """
-function nonlinear_solve!(fp::FieldProblem, ctx::TermContext, α, β, t)
+function nonlinear_solve!(fp::FieldProblem, ctx::TermContext, α, β, t; include=nothing)
     T = eltype(fp.u)
     α, β = T(α), T(β)
     A = ImplicitOperator(fp.terms, ctx, α, β, fp.tmp)
     r0 = 0.0
     for it in 1:fp.nonlinear_maxiter
-        evaluate_rhs!(fp.f_new, fp.u, fp.terms, ctx, t)
+        evaluate_rhs!(fp.f_new, fp.u, fp.terms, ctx, t; include=include)
         apply_mass!(fp.tmp, fp.u, α, ctx)                      # α M w
         @. fp.res.data = -(fp.tmp.data - β * fp.f_new.data - fp.b0.data)
         constrain_residual!(fp.res, ctx)
@@ -133,10 +141,15 @@ function theta_update!(fp::FieldProblem, ctx::TermContext, θ, Δt, t_new)
         @. fp.u.data = fp.un.data + Δt * fp.f_old.data
         return fp
     end
-    # b0 = M uⁿ + (1−θ)Δt F(uⁿ); with a mass matrix even θ = 0 needs a (well-conditioned) solve
-    apply_mass!(fp.b0, fp.un, one(θ), ctx)
+    # θ-method RHS: implicit and θ-weighted explicit terms (e.g. a time-dependent Source) are
+    # split (1−θ) at tⁿ / θ at tⁿ⁺¹ via b0 and the new-time residual. Forward-Euler-lagged
+    # explicit terms (explicit advection) enter only at tⁿ, at full weight Δt — so a
+    # time-dependent velocity does not leak into the new time. b0 carries their old-time value:
+    # (1−θ)Δt from f_old (all terms) plus the remaining θΔt from f_exp (lagged terms only).
+    apply_mass!(fp.b0, fp.un, one(θ), ctx)                       # M uⁿ
     θ < 1 && (@. fp.b0.data += (1 - θ) * Δt * fp.f_old.data)
-    return nonlinear_solve!(fp, ctx, one(θ), θ * Δt, t_new)
+    θ > 0 && _has_lagged(fp.terms) && (@. fp.b0.data += θ * Δt * fp.f_exp.data)
+    return nonlinear_solve!(fp, ctx, one(θ), θ * Δt, t_new; include=_not_lagged)
 end
 
 """
@@ -153,10 +166,11 @@ function step!(mp::MultiPhysicsProblem, Δt::Real)
         Δt > limit && @warn "Δt = $Δt exceeds the θ-method stability limit $limit for field $(nameof(fp))" maxlog = 1
         copyto!(fp.un, fp.u)
     end
-    if θ < 1   # explicit parts, all fields consistently at t^n
-        for fp in mp.problems
-            evaluate_rhs!(fp.f_old, fp.u, fp.terms, context(fp, mp), t)
-        end
+    for fp in mp.problems   # old-time RHS pieces, all fields consistently at t^n
+        ctx = context(fp, mp)
+        θ < 1 && evaluate_rhs!(fp.f_old, fp.u, fp.terms, ctx, t)                     # all terms
+        θ > 0 && _has_lagged(fp.terms) &&
+            evaluate_rhs!(fp.f_exp, fp.u, fp.terms, ctx, t; include=lag_explicit)    # lagged terms
     end
 
     for k in 1:mp.coupling_iterations

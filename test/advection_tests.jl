@@ -214,4 +214,28 @@ end
     @test err < 5e-4                                   # consistent with 2nd order at N = 48
 end
 
+# ----------------------------------------------------------------------------
+# Explicit terms are forward-Euler lagged to tⁿ, not θ-weighted into the new time.
+# With a time-dependent velocity a(x,t) = 1 + 4t (a doubles over Δt = 0.25), one filled cell
+# advects a fraction a(tⁿ)·Δt/h = 0.25 into its right neighbour — for EVERY θ. When the
+# θ-fraction wrongly used a(tⁿ⁺¹) = 2 the step gave 0.50 (BE) / 0.375 (CN). The steady fixed
+# point is unaffected (constant velocity), which is why the marching test above still passes.
+# ----------------------------------------------------------------------------
+@testset "explicit advection is lagged to the old time (time-dependent velocity)" begin
+    function neighbour_fraction(integrator)
+        dc = SerialDecomposition(CartesianGrid((7,), (0.0,), (7.0,)))   # h = 1
+        u = Field(:u, dc)
+        set!(u, x -> (2.0 < x[1] < 3.0) ? 1.0 : 0.0)                    # unit pulse in cell 3
+        a = (x, t) -> (1.0 + 4.0 * t,)                                  # a(0) = 1, a(0.25) = 2
+        mp = MultiPhysicsProblem(
+            FieldProblem(u, uniform_bcs(1, Dirichlet(0.0)), (Advection(a, Upwind1()),));
+            integrator=integrator)
+        step!(mp, 0.25)
+        return host_interior(u)[4]                                      # right neighbour, was 0
+    end
+    @test neighbour_fraction(ForwardEuler()) ≈ 0.25 atol = 1e-12
+    @test neighbour_fraction(CrankNicolson()) ≈ 0.25 atol = 1e-12
+    @test neighbour_fraction(BackwardEuler()) ≈ 0.25 atol = 1e-12
+end
+
 end
