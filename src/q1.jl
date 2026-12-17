@@ -574,9 +574,62 @@ G is the 1D gradient–mass factor ∫ N_i dN_j/dx·dx, which is ±1/2 (independ
     return sum(ntuple(d -> avel[d] * ((((b >> (d - 1)) & 1) == 1) ? one(T) : -one(T)) / 2 * (Mall / m[d]), Val(D)))
 end
 
-# (C v)_k = Σ_{E∋k} Σ_b Ce[a_E,b] v[node(E,b)];  out = base + cC·(C v).
+"""
+    q1_supg_entry(a, b, h, avel, τ) -> Se[a,b]
+
+SUPG streamline element entry `∫_E τ (avel·∇φ_a)(avel·∇φ_b) = τ Σ_d Σ_e a_d a_e ∫ ∂_d φ_a ∂_e φ_b`.
+Each `∫ ∂_d φ_a ∂_e φ_b` is a tensor product of 1D factors: 1D stiffness `(a_g==b_g ? 1:−1)/h_g`
+when g = d = e; the 1D gradient factors `(a_g==1 ? 1:−1)/2` (direction d) and `(b_g==1 ? 1:−1)/2`
+(direction e) for the off-diagonal g; the 1D mass `h_g(a_g==b_g ? 2:1)/6` otherwise. Symmetric.
+(Runtime d,e,g loops here are a known GPU-perf cost to be optimised later; constant velocity.)
+"""
+@inline function q1_supg_entry(a::Int, b::Int, h::NTuple{D,T}, avel::NTuple{D,T}, τ::T) where {D,T}
+    s = zero(T)
+    for d in 1:D, e in 1:D
+        p = one(T)
+        for g in 1:D
+            ag = (a >> (g - 1)) & 1
+            bg = (b >> (g - 1)) & 1
+            if g == d && g == e
+                p *= (ag == bg ? one(T) : -one(T)) / h[g]
+            elseif g == d
+                p *= (ag == 1 ? one(T) : -one(T)) / 2
+            elseif g == e
+                p *= (bg == 1 ? one(T) : -one(T)) / 2
+            else
+                p *= h[g] * (ag == bg ? T(2) : one(T)) / 6
+            end
+        end
+        s += avel[d] * avel[e] * p
+    end
+    return τ * s
+end
+
+"Combined advection (+ SUPG when τ≠0) element entry."
+@inline function q1_adv_supg_entry(a::Int, b::Int, h::NTuple{D,T}, avel::NTuple{D,T}, τ::T) where {D,T}
+    c = q1_advection_entry(a, b, h, avel)
+    return iszero(τ) ? c : c + q1_supg_entry(a, b, h, avel, τ)
+end
+
+"""
+    q1_supg_tau(avel, h, κ) -> τ
+
+Optimal ("doubly-asymptotic") SUPG parameter `τ = (hs/2|a|)(coth Pe^h − 1/Pe^h)`,
+`Pe^h = |a| hs/(2κ)`, with streamline element length `hs = Σ_d |a_d| h_d / |a|` (= h in 1D).
+Nodally exact for 1D linear elements. τ → 0 as |a| → 0.
+"""
+@inline function q1_supg_tau(avel::NTuple{D,T}, h::NTuple{D,T}, κ::T) where {D,T}
+    amag = sqrt(sum(ntuple(d -> avel[d]^2, Val(D))))
+    amag <= eps(T) && return zero(T)
+    hs = sum(ntuple(d -> abs(avel[d]) * h[d], Val(D))) / amag
+    Pe = amag * hs / (2κ)
+    ξ = Pe > T(1e-6) ? (coth(Pe) - inv(Pe)) : Pe / 3    # ξ → Pe/3 as Pe → 0
+    return hs / (2amag) * ξ
+end
+
+# (A v)_k = Σ_{E∋k} Σ_b Ae[a_E,b] v[node(E,b)], Ae = C (+ S if τ≠0);  out = base + cC·(A v).
 # Dirichlet node: identity row (out = v) when not accumulating, untouched otherwise — as in q1_kernel!.
-@kernel function q1_advection_kernel!(out::AbstractArray{T,D}, @Const(v), avel, q, cC, accumulate,
+@kernel function q1_advection_kernel!(out::AbstractArray{T,D}, @Const(v), avel, τ, q, cC, accumulate,
                                       dirflags, offset) where {T,D}
     I = @index(Global, Cartesian) + offset
     k = node_index(I, q.ng)
@@ -593,7 +646,7 @@ end
                 a = (NC - 1) - s                    # local corner of node k in element E
                 for b in 0:NC-1
                     J = CartesianIndex(ntuple(d -> I[d] - ((a >> (d - 1)) & 1) + ((b >> (d - 1)) & 1), Val(D)))
-                    @inbounds acc += q1_advection_entry(a, b, q.h, avel) * v[J]
+                    @inbounds acc += q1_adv_supg_entry(a, b, q.h, avel, τ) * v[J]
                 end
             end
         end
@@ -609,39 +662,46 @@ _q1_velocity(::Any, ::Type) =
     throw(ArgumentError("Q1 (finite-element) advection needs a constant NTuple velocity; " *
                         "a functional velocity is not yet supported (see docs/phase_c_supg_spec.md)."))
 
-"out = base + cC·(C v) on free nodes; base = out when accumulating, else 0."
-function q1_advection_apply!(out::Field{D}, v::Field{D}, avel, cC, accumulate::Bool, ctx::Q1Context) where {D}
-    launch_interior!(q1_advection_kernel!, ctx.decomp, out.data, v.data, avel, q1_data(ctx.decomp),
+"out = base + cC·(A v) on free nodes, A = C (+ S if τ≠0); base = out when accumulating, else 0."
+function q1_advection_apply!(out::Field{D}, v::Field{D}, avel, τ, cC, accumulate::Bool, ctx::Q1Context) where {D}
+    launch_interior!(q1_advection_kernel!, ctx.decomp, out.data, v.data, avel, τ, q1_data(ctx.decomp),
                      cC, accumulate, dirichlet_flags(ctx.bcs))
     return out
 end
 
-# F += −C u
-function rhs!(out::Field, term::Advection{V,Galerkin}, u::Field, ctx::Q1Context, t) where {V}
+# The scheme fixes the stabilisation τ: Galerkin → 0, SUPG → optimal τ (needs κ, |a|, h).
+@inline _supg_tau(::Galerkin, avel, h, ::Type{T}) where {T} = zero(T)
+@inline _supg_tau(s::SUPG, avel, h, ::Type{T}) where {T} = q1_supg_tau(avel, h, T(s.κ))
+
+# F += −(C + S) u  (S = 0 for Galerkin)
+function rhs!(out::Field, term::Advection{V,S}, u::Field, ctx::Q1Context, t) where {V,S<:Union{Galerkin,SUPG}}
     T = eltype(out)
-    q1_advection_apply!(out, u, _q1_velocity(term.velocity, T), -one(T), true, ctx)
+    avel = _q1_velocity(term.velocity, T)
+    τ = _supg_tau(term.scheme, avel, q1_data(ctx.decomp).h, T)
+    q1_advection_apply!(out, u, avel, τ, -one(T), true, ctx)
     return out
 end
 
-# Implicit treatment: the advection operator joins J = αM − βL with L = −C, so
-#   out = (accumulate ? out : 0) + c1·(M v) + scale·(L v) = … + c1·(M v) − scale·(C v).
-# For a steady solve α = c1 = 0, so only the −scale·(C v) part runs; the mass branch is for a
-# transient θ-step (out of scope now, but kept correct). This term is non-symmetric ⇒ GMRES.
-function jvp!(out::Field, term::Advection{V,Galerkin}, v::Field, ctx::Q1Context, scale, c1, accumulate) where {V}
+# Implicit treatment: the operator joins J = αM − βL with L = −(C+S), so
+#   out = (accumulate ? out : 0) + c1·(M v) + scale·(L v) = … + c1·(M v) − scale·((C+S) v).
+# For a steady solve α = c1 = 0, so only the −scale·((C+S) v) part runs; the mass branch is for
+# a transient θ-step (out of scope now, kept correct). Non-symmetric ⇒ GMRES.
+function jvp!(out::Field, term::Advection{V,S}, v::Field, ctx::Q1Context, scale, c1, accumulate) where {V,S<:Union{Galerkin,SUPG}}
     T = eltype(out)
     avel = _q1_velocity(term.velocity, T)
+    τ = _supg_tau(term.scheme, avel, q1_data(ctx.decomp).h, T)
     if iszero(c1)
-        q1_advection_apply!(out, v, avel, T(-scale), accumulate, ctx)
+        q1_advection_apply!(out, v, avel, τ, T(-scale), accumulate, ctx)
     else
-        q1_apply!(out, v, zero(T), T(c1), zero(T), accumulate, ctx)   # base + c1·(M v), Dirichlet identity
-        q1_advection_apply!(out, v, avel, T(-scale), true, ctx)        # += −scale·(C v) on free nodes
+        q1_apply!(out, v, zero(T), T(c1), zero(T), accumulate, ctx)       # base + c1·(M v), Dirichlet identity
+        q1_advection_apply!(out, v, avel, τ, T(-scale), true, ctx)         # += −scale·((C+S) v) on free nodes
     end
     return out
 end
 
-# diag(L_adv) = −C_kk = −Σ_{E∋k} Ce[a_E,a_E]. For constant velocity this is ~0 at symmetric
-# interior nodes (the Galerkin advection diagonal cancels), but boundary-adjacent nodes differ.
-@kernel function q1_advection_diag_kernel!(dg::AbstractArray{T,D}, avel, q, dirflags, offset) where {T,D}
+# diag(L) = −(C+S)_kk = −Σ_{E∋k} Ae[a_E,a_E]. The Galerkin diagonal ~cancels at symmetric
+# interior nodes; the symmetric SUPG part does not, so it stiffens the Jacobi preconditioner.
+@kernel function q1_advection_diag_kernel!(dg::AbstractArray{T,D}, avel, τ, q, dirflags, offset) where {T,D}
     I = @index(Global, Cartesian) + offset
     k = node_index(I, q.ng)
     if !is_dirichlet_node(k, q.N, dirflags)
@@ -651,16 +711,18 @@ end
             E = ntuple(d -> k[d] - 1 + ((s >> (d - 1)) & 1), Val(D))
             if inside_element(E, q.N)
                 a = (NC - 1) - s
-                acc += q1_advection_entry(a, a, q.h, avel)
+                acc += q1_adv_supg_entry(a, a, q.h, avel, τ)
             end
         end
         @inbounds dg[I] -= acc
     end
 end
 
-function add_diagonal!(dg::Field, term::Advection{V,Galerkin}, ctx::Q1Context) where {V}
+function add_diagonal!(dg::Field, term::Advection{V,S}, ctx::Q1Context) where {V,S<:Union{Galerkin,SUPG}}
     T = eltype(dg)
-    launch_interior!(q1_advection_diag_kernel!, ctx.decomp, dg.data, _q1_velocity(term.velocity, T),
+    avel = _q1_velocity(term.velocity, T)
+    τ = _supg_tau(term.scheme, avel, q1_data(ctx.decomp).h, T)
+    launch_interior!(q1_advection_diag_kernel!, ctx.decomp, dg.data, avel, τ,
                      q1_data(ctx.decomp), dirichlet_flags(ctx.bcs))
     return dg
 end

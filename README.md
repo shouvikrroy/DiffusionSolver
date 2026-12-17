@@ -205,8 +205,16 @@ the nonlinear `Limited` flux uses the upwind Jacobian as a deferred correction (
 `nonlinear_maxiter > 1`), converging to the same TVD solution. The velocity is taken steady
 (evaluated at `t=0`) in the Jacobian; a time-dependent velocity is corrected by Newton.
 
-**Phase C — finite elements.** A Q1 Galerkin advection operator plus SUPG stabilisation
-(steady first, then the transient SUPG mass).
+**Phase C — finite elements (steady, done).** The Q1 Galerkin advection operator
+`C_ij = ∫ φ_i (a·∇φ_j)` for a constant divergence-free velocity, plus **SUPG** stabilisation
+`S_ij = ∫ τ (a·∇φ_i)(a·∇φ_j)` with the optimal `τ = (h/2|a|)(coth Pe^h − 1/Pe^h)`
+(Brooks & Hughes, 1982). Written as FE schemes for the existing `Advection` term —
+`Advection(a, Galerkin())` and `Advection(a, SUPG(κ))` — built node-centrically like K and M,
+non-symmetric so solved with GMRES. Unstabilised Galerkin oscillates for cell Péclet > 2 (it
+reproduces the MECE E6106 HW2 Pe = 20 reference, `min u = −3.2787`); SUPG is nodally exact in
+1D at any mesh. Steady and constant-velocity, 1D/2D (3D untested); the source-term SUPG load
+(for `f ≠ 0`) and the transient SUPG mass are the remaining Phase C work. See
+`docs/phase_c_supg_spec.md`.
 
 ## Verification (all passing)
 
@@ -248,6 +256,10 @@ the nonlinear `Limited` flux uses the upwind Jacobian as a deferred correction (
 | Implicit advection removes the advective CFL (50× CFL step) | – | stable, no warning |
 | Implicit Limited deferred correction = explicit Limited steady | – | agree to 1e-5 |
 | FieldProblem refuses CG for implicit advection, accepts GMRES | – | pass |
+| Q1 Galerkin advection operator vs independent assembly (1D, 2D) | exact | agree to 1e-16 |
+| Q1 Galerkin HW2 Pe=20: reproduces the Galerkin oscillation (min u) | −3.2787 (FEniCSx) | −3.2787 |
+| Q1 SUPG stabilised operator (C+S) vs independent assembly (1D, 2D) | exact | agree to 1e-12 |
+| Q1 SUPG nodal exactness, 1D Pe=20, every mesh (cures oscillation) | machine precision | < 1e-10 |
 
 ## Performance work (steps 1–2: GPU port and CG fusion)
 

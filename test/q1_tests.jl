@@ -79,6 +79,46 @@ function assemble_q1_adv_2d(N, avel)
     return sparse(Iv, Jv, Cv, n1^2, n1^2)
 end
 
+"Independent reference for the 1D SUPG matrix S_ij = ∫ τ (a φ_i')(a φ_j'), constant a and τ."
+function assemble_q1_supg_1d(N, a, τ)
+    h = 1 / N; n1 = N + 1
+    ξ = (-1 / sqrt(3), 1 / sqrt(3))
+    dφ(p) = p == 0 ? -0.5 : 0.5
+    Iv = Int[]; Jv = Int[]; Sv = Float64[]
+    for e in 0:N-1, ai in 0:1, bi in 0:1
+        s = 0.0
+        for qx in ξ
+            gai = dφ(ai) * 2 / h; gbi = dφ(bi) * 2 / h
+            s += (h / 2) * τ * (a * gai) * (a * gbi)
+        end
+        push!(Iv, e + ai + 1); push!(Jv, e + bi + 1); push!(Sv, s)
+    end
+    return sparse(Iv, Jv, Sv, n1, n1)
+end
+
+"Independent reference for the 2D SUPG matrix S_ij = ∫ τ (a·∇φ_i)(a·∇φ_j), constant a and τ."
+function assemble_q1_supg_2d(N, avel, τ)
+    ax, ay = avel
+    h = 1 / N; n1 = N + 1
+    gid(i, j) = i + 1 + j * n1
+    ξ = (-1 / sqrt(3), 1 / sqrt(3))
+    φ1(p, x) = p == 0 ? (1 - x) / 2 : (1 + x) / 2
+    dφ1(p) = p == 0 ? -0.5 : 0.5
+    Iv = Int[]; Jv = Int[]; Sv = Float64[]
+    for ey in 0:N-1, ex in 0:N-1, ai in 0:3, bi in 0:3
+        a = (ai & 1, ai >> 1); b = (bi & 1, bi >> 1)
+        s = 0.0
+        for qx in ξ, qy in ξ
+            w = (h / 2)^2
+            gax = dφ1(a[1]) * (2 / h) * φ1(a[2], qy); gay = φ1(a[1], qx) * dφ1(a[2]) * (2 / h)
+            gbx = dφ1(b[1]) * (2 / h) * φ1(b[2], qy); gby = φ1(b[1], qx) * dφ1(b[2]) * (2 / h)
+            s += w * τ * (ax * gax + ay * gay) * (ax * gbx + ay * gby)
+        end
+        push!(Iv, gid(ex + a[1], ey + a[2])); push!(Jv, gid(ex + b[1], ey + b[2])); push!(Sv, s)
+    end
+    return sparse(Iv, Jv, Sv, n1^2, n1^2)
+end
+
 function q1_steady_errors(D, Ns, uex, f, bcs; κ=1.0, k=0.0, mass=:consistent)
     errs = Float64[]
     for N in Ns
@@ -170,6 +210,53 @@ end
     @test count(diff(uf) .< -1e-9) == 0                # monotone, no spurious wiggles
     @test minimum(uf) ≥ -1e-8
     @test maximum(abs.(uf .- uexact.(xs))) < 0.1       # 2nd-order Galerkin, converging
+end
+
+@testset "Q1 SUPG stabilised operator matches independent (C+S) assembly" begin
+    # rhs! of the SUPG advection adds −(C+S) u; compare against independently assembled C and S
+    # (with the code's own τ) on the free nodes.
+    let N = 9, a = 1.3, κ = 0.07
+        τ = DiffusionSolver.q1_supg_tau((a,), (1 / N,), κ)
+        A = assemble_q1_adv_1d(N, a) + assemble_q1_supg_1d(N, a, τ)
+        sp = Q1Space(unit_grid(1, N))
+        ctx = TermContext(sp, BoundaryConditions((Dirichlet(0.0), Dirichlet(0.0))), Dict{Symbol,Any}())
+        v = Field(:v, sp); Fv = Field(:Fv, sp); interior(v) .= randn(N + 1)
+        fill!(Fv.data, 0); rhs!(Fv, Advection((a,), SUPG(κ)), v, ctx, 0.0)
+        vv = vec(host_interior(v)); free = [!(i == 0 || i == N) for i in 0:N]
+        @test vec(host_interior(Fv))[free] ≈ (-(A * vv))[free] rtol = 1e-12
+    end
+    let N = 7, avel = (0.9, -1.4), κ = 0.1
+        τ = DiffusionSolver.q1_supg_tau(avel, (1 / N, 1 / N), κ)
+        A = assemble_q1_adv_2d(N, avel) + assemble_q1_supg_2d(N, avel, τ)
+        sp = Q1Space(unit_grid(2, N))
+        ctx = TermContext(sp, BoundaryConditions((Dirichlet(0.0), Dirichlet(0.0)),
+                                                 (Dirichlet(0.0), Dirichlet(0.0))), Dict{Symbol,Any}())
+        v = Field(:v, sp); Fv = Field(:Fv, sp); interior(v) .= randn(N + 1, N + 1)
+        fill!(Fv.data, 0); rhs!(Fv, Advection(avel, SUPG(κ)), v, ctx, 0.0)
+        vv = vec(host_interior(v)); free = vec([!(i == 0 || i == N || j == 0 || j == N) for i in 0:N, j in 0:N])
+        @test vec(host_interior(Fv))[free] ≈ (-(A * vv))[free] rtol = 1e-12
+    end
+end
+
+@testset "Q1 SUPG: nodal exactness at Pe=20 (HW2) — cures the Galerkin oscillation" begin
+    # Optimal τ makes 1D linear SUPG nodally exact at ANY mesh, including the coarse grids where
+    # unstabilised Galerkin oscillates (cf. the test above: min u = −3.28, error 3.46 at N=5).
+    a = 1.0; κ = 0.05
+    uexact(x) = 10 * (exp(20x) - 1) / (exp(20) - 1)
+    function solve_supg(N)
+        sp = Q1Space(unit_grid(1, N))
+        u = Field(:u, sp)
+        bcs = BoundaryConditions((Dirichlet(0.0), Dirichlet(10.0)))
+        terms = (Diffusion(κ), Advection((a,), SUPG(κ); implicit=true))
+        solve_steady!(MultiPhysicsProblem(FieldProblem(u, bcs, terms;
+                                                       linsolver=GMRES(rtol=1e-13, restart=60))))
+        return host_interior(u)
+    end
+    for N in (5, 10, 40)
+        u = solve_supg(N); xs = range(0, 1; length=N + 1)
+        @test maximum(abs.(u .- uexact.(xs))) < 1e-10      # nodally exact at every resolution
+        @test minimum(u) ≥ -1e-10                           # monotone: no undershoot
+    end
 end
 
 @testset "Q1 operator symmetry and diagonal ($(D)D, mass=$mass)" for D in (2, 3), mass in (:consistent, :lumped)

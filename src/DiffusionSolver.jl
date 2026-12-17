@@ -53,7 +53,7 @@ export Field, interior, to_host, host_interior, set!, dot_interior, norm_interio
 export AbstractBC, Dirichlet, Neumann, BoundaryConditions, uniform_bcs, fill_ghosts!
 # physics
 export AbstractTerm, Diffusion, Source, LinearReaction, FieldCoupling, TermContext
-export Advection, AdvectionScheme, Upwind1, Central2, Limited, Galerkin
+export Advection, AdvectionScheme, Upwind1, Central2, Limited, Galerkin, SUPG
 export rhs!, jvp!, add_diagonal!, is_implicit, is_symmetric, required_ghost_width, stable_dt
 # solvers and time integration
 export AbstractLinearSolver, CG, GMRES, SolveStats, Multigrid

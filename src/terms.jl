@@ -333,6 +333,25 @@ oscillates for cell Péclet > 2, exactly as `Central2` does in finite volume; th
 struct Galerkin <: AdvectionScheme end
 scheme_ghost_width(::Galerkin) = 1
 
+"""
+    SUPG(κ)
+
+Streamline-Upwind/Petrov–Galerkin stabilisation of the Q1 advection operator (Brooks &
+Hughes, 1982), used with a `Q1Space`. On top of the Galerkin matrix `C` it adds the
+streamline term `S_ij = ∫ τ (a·∇φ_i)(a·∇φ_j)`, with the optimal ("doubly-asymptotic")
+parameter `τ = (h/2|a|)(coth Pe^h − 1/Pe^h)`, `Pe^h = |a|h/(2κ)`. In 1D linear elements this
+gives the nodally exact solution. `κ` is the physical diffusivity, needed to form τ (pass the
+same value as the `Diffusion` term). The element-interior strong-form diffusion residual
+`−∇·(κ∇u)` vanishes for Q1 with constant κ, so the stabilisation reduces to the streamline
+term. See `docs/phase_c_supg_spec.md`. Currently constant velocity; steady only; source-term
+SUPG load (needed for consistency when f≠0) is added in the next step.
+"""
+struct SUPG{T} <: AdvectionScheme
+    κ::T
+end
+SUPG(κ::Real) = SUPG{typeof(float(κ))}(float(κ))
+scheme_ghost_width(::SUPG) = 1
+
 # Reconstructed value on the "+" face of cell at index I in direction e (the face between
 # I and I+e), given the face-normal velocity af. Each scheme reads only its own stencil
 # width, so the 1-ghost schemes never touch a second ghost layer. The "−" face of cell I is

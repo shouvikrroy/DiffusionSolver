@@ -68,8 +68,16 @@ velocity at t=0 (exact for a steady velocity; Newton corrects a time-dependent o
 Not yet: Q1 GPU results; GPU timing of multigrid; Q1 multigrid (nodal transfers); red-black Gauss–Seidel
 smoother; MPI backend (`MPIDecomposition`, which Shouvik wants to write himself with
 guidance); Q2 elements; comparison with the lab solver.
-Advection roadmap: Phase A (explicit FV) and Phase B (implicit FV + GMRES) done;
-Phase C = Q1 Galerkin advection then SUPG (steady first, then the transient SUPG mass).
+Advection roadmap: Phase A (explicit FV) and Phase B (implicit FV + GMRES) done.
+Phase C (Q1 FE advection): steady Galerkin + SUPG done — `Advection(a, Galerkin())` and
+`Advection(a, SUPG(κ))` FE schemes (constant velocity, 1D/2D, 3D untested); C and C+S match
+independent assembly to 1e-12/1e-16; Galerkin reproduces the HW2 Pe=20 oscillation
+(min u = −3.2787 vs the course's FEniCSx reference), SUPG is nodally exact in 1D at any mesh
+with optimal τ; solved with GMRES. Still to do in Phase C: the source-term SUPG load (needed
+for consistency / 2nd-order MMS when f≠0), a 2D steady MMS convergence test, and the
+transient SUPG mass. Spec: `docs/phase_c_supg_spec.md`. The project (course MECE E6106) is
+this FE advection-diffusion with SUPG, validated against the FEniCSx HW2 case; the custom
+solver is the accepted programming component.
 Velocity is assumed divergence-free (incompressible). Phase A is intended for a project
 presentation.
 
