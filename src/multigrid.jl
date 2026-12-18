@@ -267,6 +267,25 @@ function smooth!(L::MGLevel, e::Field, r::Field, ν::Int, ω, from_zero::Bool)
     return e
 end
 
+# ----------------------------------------------------------------------------
+# Grid transfers. Each discretisation supplies a restriction/prolongation pair so
+# vcycle! stays discretisation-agnostic: finite volume uses the cell-centred kernels
+# above; Q1 adds nodal ones (see q1.jl). restriction is R, prolongation is P.
+# ----------------------------------------------------------------------------
+
+"rc = R rf  — finite-volume cell-centred restriction (Pᵀ / 2ᴰ, ghost signs folded in)."
+function mg_restrict!(rc::Field{D,T,A,<:SerialDecomposition}, rf::Field, h::MGHierarchy) where {D,T,A}
+    dc = rc.decomp
+    launch_interior!(restrict_kernel!, dc, rc.data, rf.data, local_size(dc), local_size(rf.decomp),
+                     h.signs, ghost_width(dc))
+end
+
+"zf += P ec  — finite-volume cell-centred prolongation."
+function mg_prolong_add!(zf::Field{D,T,A,<:SerialDecomposition}, ec::Field, h::MGHierarchy) where {D,T,A}
+    launch_interior!(prolong_add_kernel!, zf.decomp, zf.data, ec.data, local_size(ec.decomp),
+                     h.signs, ghost_width(zf.decomp))
+end
+
 """
     vcycle!(z, r, h)
 
@@ -281,12 +300,9 @@ function vcycle!(z::Field, r::Field, h::MGHierarchy, ℓ::Int=1)
     apply!(L.t, L.A, z)
     launch_interior!(residual_kernel!, z.decomp, L.t.data, r.data)          # t = r − J z
     C = h.levels[ℓ+1]
-    dc = C.r.decomp
-    launch_interior!(restrict_kernel!, dc, C.r.data, L.t.data, local_size(dc), local_size(z.decomp),
-                     h.signs, ghost_width(dc))
+    mg_restrict!(C.r, L.t, h)                                                # C.r = R (r − J z)
     vcycle!(C.e, C.r, h, ℓ + 1)
-    launch_interior!(prolong_add_kernel!, z.decomp, z.data, C.e.data, local_size(dc), h.signs,
-                     ghost_width(z.decomp))
+    mg_prolong_add!(z, C.e, h)                                               # z += P C.e
     smooth!(L, z, r, h.smoothing, h.ω, false)
     return z
 end

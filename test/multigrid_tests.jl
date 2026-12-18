@@ -115,13 +115,73 @@ end
     @test h !== nothing && length(h.levels) >= 4
 end
 
-@testset "unsupported configurations are reported" begin
-    sp = Q1Space(unit_grid(2, 8))
-    u = Field(:u, sp)
-    fp = FieldProblem(u, uniform_bcs(2, Dirichlet(0.0)), (Diffusion(1.0), Source(1.0));
-                      linsolver=CG(preconditioner=Multigrid()))
-    @test_throws ArgumentError solve_steady!(MultiPhysicsProblem(fp))
-    # grids that cannot be halved fall back to a single level (Jacobi sweeps): still converges
+@testset "Q1 nodal multigrid" begin
+    # Restriction is the exact transpose of prolongation: R = Pᵀ (σ = 1, no 1/2ᴰ — that
+    # factor normalises FV cell averages and does not apply to nodal FE transfers).
+    @testset "nodal restriction = transpose of prolongation ($(D)D)" for D in (2, 3)
+        Random.seed!(7)
+        N = D == 2 ? 12 : 8
+        df = Q1Space(unit_grid(D, N)); dc = DSm.coarsen(df)
+        rf = Field(:rf, df); interior(rf) .= randn(size(interior(rf)))
+        ec = Field(:ec, dc); interior(ec) .= randn(size(interior(ec)))
+        Rr = Field(:Rr, dc); Pe = Field(:Pe, df)
+        DSm.launch_interior!(DSm.q1_restrict_kernel!, dc, Rr.data, rf.data, local_size(df), 1)
+        DSm.launch_interior!(DSm.q1_prolong_add_kernel!, df, Pe.data, ec.data, local_size(dc), 1)
+        @test dot_interior(Rr, ec) ≈ dot_interior(rf, Pe) rtol = 1e-12
+        # prolongation of a constant reproduces that constant at every node (boundaries included)
+        set!(ec, 1.0); fill!(Pe.data, 0)
+        DSm.launch_interior!(DSm.q1_prolong_add_kernel!, df, Pe.data, ec.data, local_size(dc), 1)
+        @test all(≈(1.0), host_interior(Pe))
+    end
+
+    # Direct SPD operator (Neumann + mass = M + K, cleanly positive definite on the full node
+    # space): MG-CG is mesh-independent, Jacobi-CG grows ~1/h.
+    q1_op(N) = (sp = Q1Space(unit_grid(2, N));
+                (sp, DSm.ImplicitOperator((Diffusion(1.0),),
+                                          TermContext(sp, uniform_bcs(2, Neumann(0.0)), Dict{Symbol,Any}()),
+                                          1.0, 1.0, Field(:tmp, sp))))
+    @testset "mesh-independent iterations, same answer as Jacobi-CG" begin
+        Random.seed!(8)
+        Ns = (32, 64, 128); itj = Int[]; itm = Int[]
+        for N in Ns
+            sp, A = q1_op(N)
+            b = Field(:b, sp); interior(b) .= randn(size(interior(b)))
+            xj = Field(:xj, sp); xm = Field(:xm, sp)
+            sj = CG(rtol=1e-10, maxiter=20000); sm = CG(rtol=1e-10, preconditioner=Multigrid())
+            stj = DSm.solve!(xj, A, b, sj, DSm.workspace(sj, xj))
+            stm = DSm.solve!(xm, A, b, sm, DSm.workspace(sm, xm))
+            @test stj.converged && stm.converged
+            @test host_interior(xm) ≈ host_interior(xj) rtol = 1e-8
+            push!(itj, stj.iterations); push!(itm, stm.iterations)
+        end
+        println("  Q1 MG-CG iterations, N = $(Ns): $(itm)  (Jacobi-CG: $(itj))")
+        @test maximum(itm) <= 10
+        @test maximum(itm) - minimum(itm) <= 2
+        @test 10 * itm[end] < itj[end]            # MG flat while Jacobi grows with the mesh
+    end
+
+    # Inside the solver: Q1 Poisson MMS keeps 2nd-order accuracy with MG-CG in few iterations.
+    @testset "MG-CG inside the solver: Poisson MMS order 2" begin
+        u2(x) = sin(π * x[1]) * sin(π * x[2])
+        errs = Float64[]; its = Int[]
+        for N in (16, 32, 64, 128)
+            sp = Q1Space(unit_grid(2, N))
+            u = Field(:u, sp)
+            fp = FieldProblem(u, uniform_bcs(2, Dirichlet(0.0)),
+                              (Diffusion(1.0), Source((x, t) -> 2π² * sin(π * x[1]) * sin(π * x[2])));
+                              linsolver=CG(rtol=1e-10, preconditioner=Multigrid()))
+            solve_steady!(MultiPhysicsProblem(fp))
+            @test fp.last_stats.converged
+            push!(its, fp.last_stats.iterations); push!(errs, error_norms(u, u2).L2)
+        end
+        println("  Q1 MG-CG in-solver iterations: $(its)")
+        @test maximum(its) <= 12
+        @test all(o -> isapprox(o, 2; atol=0.1), orders(errs))
+    end
+end
+
+@testset "non-coarsenable grids fall back to Jacobi sweeps" begin
+    # a grid that cannot be halved collapses to a single level (Jacobi sweeps): still converges
     dc, A = mg_operator(2, 7)
     b = set!(Field(:b, dc), 1.0); x = Field(:x, dc); s = CG(rtol=1e-10, preconditioner=Multigrid())
     @test DSm.solve!(x, A, b, s, DSm.workspace(s, x)).converged

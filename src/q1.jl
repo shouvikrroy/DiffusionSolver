@@ -781,3 +781,86 @@ function error_norms(::Q1Space, f::Field, exact::Function)
     end
     return (L2=sqrt(global_sum(f.decomp, s2)), Linf=global_max(f.decomp, smax))
 end
+
+# ----------------------------------------------------------------------------
+# Geometric multigrid support for Q1 (nodal transfers)
+#
+# The V-cycle, damped-Jacobi smoother and hierarchy in multigrid.jl are
+# discretisation-agnostic (they go through apply! and the inverse diagonal), so Q1
+# only has to supply grid coarsening and the nodal restriction/prolongation pair.
+# Coarsening halves the ELEMENTS per direction, so the nodes nest: coarse node j
+# sits on fine node 2j−1. Prolongation is bilinear interpolation; restriction is its
+# scaled transpose, the full-weighting [½ 1 ½]ᴰ stencil. Unlike the finite-volume
+# transfers there is no 1/2ᴰ factor (that normalises cell averages) and no ghost-sign
+# folding: Q1 boundary nodes are real DOFs, and the homogeneous correction is zero
+# there because the operator keeps identity rows at Dirichlet nodes on every level.
+# ----------------------------------------------------------------------------
+
+supports_multigrid(::Q1Space) = true
+
+can_coarsen(d::Q1Space, min_cells) = all(n -> iseven(n) && n ÷ 2 >= min_cells, d.grid.N)
+
+function coarsen(d::Q1Space)
+    g = d.grid
+    gc = CartesianGrid(g.N .÷ 2, g.lo, g.hi; T=eltype(g))
+    return Q1Space(gc; backend=compute_backend(d), mass=(d.lumped ? :lumped : :consistent))
+end
+
+"Nodal full-weighting restriction rc = Pᵀ rf (the [½ 1 ½]ᴰ stencil; FE scaling, no 1/2ᴰ)."
+@kernel function q1_restrict_kernel!(rc::AbstractArray{T,D}, @Const(rf), Nf, ng, offset) where {T,D}
+    I = @index(Global, Cartesian) + offset
+    c = ntuple(d -> I[d] - ng, Val(D))                       # 1-based coarse node
+    acc = zero(T)
+    for j in 0:(3^D - 1)                                     # fine nodes 2c−1 + {−1,0,1} per dim
+        o = ntuple(d -> (j ÷ 3^(d - 1)) % 3 - 1, Val(D))
+        f = ntuple(d -> 2c[d] - 1 + o[d], Val(D))
+        valid = true
+        w = one(T)
+        for d in 1:D
+            valid &= 1 <= f[d] <= Nf[d]
+            w *= iszero(o[d]) ? one(T) : T(0.5)
+        end
+        if valid
+            @inbounds acc += w * rf[CartesianIndex(ntuple(d -> f[d] + ng, Val(D)))]
+        end
+    end
+    @inbounds rc[I] = acc
+end
+
+"Nodal bilinear prolongation zf += P ec."
+@kernel function q1_prolong_add_kernel!(zf::AbstractArray{T,D}, @Const(ec), Nc, ng, offset) where {T,D}
+    I = @index(Global, Cartesian) + offset
+    f = ntuple(d -> I[d] - ng, Val(D))                       # 1-based fine node
+    acc = zero(T)
+    for j in 0:(1 << D - 1)                                  # per even dim pick lower/upper parent
+        valid = true
+        w = one(T)
+        c = ntuple(Val(D)) do d
+            isodd(f[d]) ? ((f[d] + 1) >> 1) : ((f[d] >> 1) + ((j >> (d - 1)) & 1))
+        end
+        for d in 1:D
+            if isodd(f[d])
+                ((j >> (d - 1)) & 1) == 1 && (valid = false) # coincident node: count once
+            else
+                w *= T(0.5)
+            end
+            valid &= 1 <= c[d] <= Nc[d]
+        end
+        if valid
+            @inbounds acc += w * ec[CartesianIndex(ntuple(d -> c[d] + ng, Val(D)))]
+        end
+    end
+    @inbounds zf[I] += acc
+end
+
+"rc = R rf  — Q1 nodal restriction."
+function mg_restrict!(rc::Field{D,T,A,<:Q1Space}, rf::Field, ::MGHierarchy) where {D,T,A}
+    launch_interior!(q1_restrict_kernel!, rc.decomp, rc.data, rf.data,
+                     local_size(rf.decomp), ghost_width(rc.decomp))
+end
+
+"zf += P ec  — Q1 nodal prolongation."
+function mg_prolong_add!(zf::Field{D,T,A,<:Q1Space}, ec::Field, ::MGHierarchy) where {D,T,A}
+    launch_interior!(q1_prolong_add_kernel!, zf.decomp, zf.data, ec.data,
+                     local_size(ec.decomp), ghost_width(zf.decomp))
+end
