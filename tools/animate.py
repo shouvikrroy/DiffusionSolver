@@ -146,7 +146,7 @@ def render_transient_cmp():
     FuncAnimation(fig, draw, frames=len(meta), interval=120).save(
         os.path.join(ROOT, "transient_cmp.gif"), writer=PillowWriter(fps=12))
     print("wrote", os.path.join(ROOT, "transient_cmp.gif"))
-    for tag, k in (("early", 3), ("steady", len(meta) - 1)):
+    for tag, k in (("early", 3), ("mid", len(meta) // 2), ("steady", len(meta) - 1)):
         draw(k); fig.savefig(os.path.join(ROOT, f"fig_transient_cmp_{tag}.png"), dpi=110)
     plt.close(fig)
 
@@ -177,7 +177,7 @@ def render_transient_supg():
     FuncAnimation(fig, draw, frames=len(meta), interval=120).save(
         os.path.join(ROOT, "transient_supg.gif"), writer=PillowWriter(fps=12))
     print("wrote", os.path.join(ROOT, "transient_supg.gif"))
-    for tag, k in (("early", 3), ("steady", len(meta) - 1)):
+    for tag, k in (("early", 3), ("mid", len(meta) // 2), ("steady", len(meta) - 1)):
         draw(k); fig.savefig(os.path.join(ROOT, f"fig_transient_supg_{tag}.png"), dpi=110)
     plt.close(fig)
 
