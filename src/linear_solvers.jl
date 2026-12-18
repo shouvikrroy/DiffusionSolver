@@ -321,12 +321,16 @@ batched Arnoldi, like the fused CG, is a future optimisation.
 =#
 
 """
-    GMRES(; rtol=1e-10, atol=1e-14, maxiter=10_000, restart=30, jacobi=true)
+    GMRES(; rtol=1e-10, atol=1e-14, maxiter=10_000, restart=30, jacobi=true, preconditioner=nothing)
 
 Restarted GMRES(`restart`) for general (non-symmetric) operators, e.g. implicit advection.
 Same convergence test and `atol` meaning as [`CG`](@ref). `maxiter` counts Arnoldi steps
 across all restarts; `restart` (= m) is the basis size, trading memory (m+1 vectors) for the
-convergence that a longer basis gives. Right Jacobi preconditioning by default.
+convergence that a longer basis gives.
+
+Right preconditioning (so the minimised quantity stays the true residual): Jacobi by default
+(`jacobi=true`), or geometric multigrid (`preconditioner=Multigrid()`), one V-cycle per Arnoldi
+step, whose iteration count does not grow with the mesh.
 """
 Base.@kwdef struct GMRES{T<:Real} <: AbstractLinearSolver
     rtol::T = 1e-10
@@ -334,17 +338,20 @@ Base.@kwdef struct GMRES{T<:Real} <: AbstractLinearSolver
     maxiter::Int = 10_000
     restart::Int = 30
     jacobi::Bool = true
+    preconditioner::Any = nothing
 end
 
 struct GMRESWorkspace{F<:Field,T}
     V::Vector{F}        # Krylov basis, length restart+1
     z::F                # right-preconditioned vector / correction accumulator
+    w::F                # scratch for the preconditioned correction (multigrid)
     Minv::F             # Jacobi preconditioner D⁻¹ (ones if jacobi=false)
     H::Matrix{T}        # (restart+1) × restart Hessenberg
     g::Vector{T}        # rotated right-hand side; |g[k+1]| is the residual estimate
     cs::Vector{T}       # Givens cosines
     sn::Vector{T}       # Givens sines
     y::Vector{T}        # least-squares solution
+    mg::Base.RefValue{Any}   # cached multigrid hierarchy (rebuilt if α, β or terms change)
 end
 
 function workspace(s::GMRES, f::Field)
@@ -352,8 +359,9 @@ function workspace(s::GMRES, f::Field)
     m >= 1 || throw(ArgumentError("GMRES restart must be >= 1"))
     T = eltype(f)
     V = [similar(f, Symbol(:gmres_v, i)) for i in 1:m+1]
-    return GMRESWorkspace(V, similar(f, :gmres_z), similar(f, :gmres_Minv),
-                          zeros(T, m + 1, m), zeros(T, m + 1), zeros(T, m), zeros(T, m), zeros(T, m))
+    return GMRESWorkspace(V, similar(f, :gmres_z), similar(f, :gmres_w), similar(f, :gmres_Minv),
+                          zeros(T, m + 1, m), zeros(T, m + 1), zeros(T, m), zeros(T, m), zeros(T, m),
+                          Ref{Any}(nothing))
 end
 
 "Givens rotation (c, s, r) with [c s; −s c]·[a; b] = [r; 0]; hypot guards over/underflow."
@@ -365,11 +373,17 @@ end
 function solve!(x::Field, A, b::Field, s::GMRES, ws::GMRESWorkspace)
     d = x.decomp
     T = eltype(x)
-    V, z, Minv = ws.V, ws.z, ws.Minv
+    V, z, w, Minv = ws.V, ws.z, ws.w, ws.Minv
     H, g, cs, sn, y = ws.H, ws.g, ws.cs, ws.sn, ws.y
     m = s.restart
 
-    if s.jacobi
+    mg = nothing
+    if s.preconditioner isa Multigrid
+        mg = ws.mg[]
+        if mg === nothing || !matches(mg, A)
+            mg = build_hierarchy(A, x, s.preconditioner); ws.mg[] = mg
+        end
+    elseif s.jacobi
         diagonal!(Minv, A)
         interior(Minv) .= inv.(interior(Minv))
     else
@@ -394,8 +408,8 @@ function solve!(x::Field, A, b::Field, s::GMRES, ws::GMRESWorkspace)
         jend = m
         for j in 1:m
             total += 1
-            # w = A·D⁻¹·V[j]  →  V[j+1]
-            interior(z) .= interior(Minv) .* interior(V[j])
+            # right-precondition then apply the operator: V[j+1] = A·M⁻¹·V[j]
+            mg === nothing ? (interior(z) .= interior(Minv) .* interior(V[j])) : vcycle!(z, V[j], mg)
             apply!(V[j+1], A, z)
             # CGS2: classical Gram–Schmidt against V[1..j], run twice
             for i in 1:j
@@ -442,7 +456,12 @@ function solve!(x::Field, A, b::Field, s::GMRES, ws::GMRESWorkspace)
         for i in 1:jend
             interior(z) .+= y[i] .* interior(V[i])
         end
-        interior(x) .+= interior(Minv) .* interior(z)
+        if mg === nothing
+            interior(x) .+= interior(Minv) .* interior(z)      # x += D⁻¹·(Σ yᵢ Vᵢ)
+        else
+            vcycle!(w, z, mg)                                  # x += B·(Σ yᵢ Vᵢ)
+            interior(x) .+= interior(w)
+        end
 
         rnorm <= tol && return SolveStats(total, Float64(rnorm), true, total)
     end

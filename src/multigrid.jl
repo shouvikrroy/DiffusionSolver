@@ -76,6 +76,9 @@ coarsen_term(t::AbstractTerm, fine, coarse) =
     is_implicit(t) ? throw(ArgumentError("multigrid: no coarsening rule for $(typeof(t))")) : nothing
 coarsen_term(t::LinearReaction, fine, coarse) = t
 coarsen_term(t::Diffusion{<:Number}, fine, coarse) = t
+# Constant-velocity advection rediscretises to the same term; SUPG's τ recomputes from each
+# level's h inside the kernel. Explicit advection does not enter the operator (→ nothing).
+coarsen_term(t::Advection, fine, coarse) = is_implicit(t) ? t : nothing
 
 "Variable κ: each coarse cell gets the average of its 2^D children; ghosts copy the nearest interior cell."
 function coarsen_term(t::Diffusion{<:AbstractArray}, fine::AbstractDecomposition{D},

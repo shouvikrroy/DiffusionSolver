@@ -180,6 +180,30 @@ end
     end
 end
 
+@testset "Q1 multigrid-GMRES for advection–diffusion (SUPG)" begin
+    # The non-symmetric SUPG operator uses GMRES; multigrid goes in as a right-preconditioner
+    # (one V-cycle per Arnoldi step). This is the boundary-layer benchmark case.
+    κ = 0.05; a = (1.0, 0.5)
+    layer = BoundaryConditions((Dirichlet(1.0), Dirichlet(0.0)), (Dirichlet(1.0), Dirichlet(0.0)))
+    Ns = (40, 80, 160); itj = Int[]; itm = Int[]
+    for N in Ns
+        sp = Q1Space(CartesianGrid((N, N), (0.0, 0.0), (1.0, 1.0)))
+        terms = (Diffusion(κ), Advection(a, SUPG(κ); implicit=true))
+        uj = Field(:uj, sp); um = Field(:um, sp)
+        fpj = FieldProblem(uj, layer, terms; linsolver=GMRES(rtol=1e-9, restart=120, maxiter=200_000))
+        fpm = FieldProblem(um, layer, terms;
+                           linsolver=GMRES(rtol=1e-9, restart=120, maxiter=200_000, preconditioner=Multigrid()))
+        solve_steady!(MultiPhysicsProblem(fpj)); solve_steady!(MultiPhysicsProblem(fpm))
+        @test fpj.last_stats.converged && fpm.last_stats.converged
+        @test host_interior(um) ≈ host_interior(uj) rtol = 1e-6
+        push!(itj, fpj.last_stats.iterations); push!(itm, fpm.last_stats.iterations)
+    end
+    println("  Q1 MG-GMRES iterations (SUPG), N = $(Ns): $(itm)  (Jacobi-GMRES: $(itj))")
+    @test maximum(itm) <= 15
+    @test maximum(itm) - minimum(itm) <= 3
+    @test 10 * itm[end] < itj[end]            # flat while Jacobi-GMRES grows with the mesh
+end
+
 @testset "non-coarsenable grids fall back to Jacobi sweeps" begin
     # a grid that cannot be halved collapses to a single level (Jacobi sweeps): still converges
     dc, A = mg_operator(2, 7)
