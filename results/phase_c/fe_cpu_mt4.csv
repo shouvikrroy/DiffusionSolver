@@ -1,0 +1,3 @@
+tool,device,precision,scheme,N,dofs,gmres_iters,residual,converged,rtol,solve_best_ms,solve_median_ms
+julia,cpu,f64,galerkin,160,25921,609,8.924e-10,true,1e-09,3142.811,3252.723
+julia,cpu,f64,supg,160,25921,605,9.227e-10,true,1e-09,3220.017,3270.393
