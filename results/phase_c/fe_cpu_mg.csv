@@ -5,3 +5,7 @@ julia-mg,cpu,f64,galerkin,160,25921,9,2.268e-10,true,1e-09,49.201,49.984
 julia-mg,cpu,f64,supg,40,1681,10,1.734e-10,true,1e-09,12.365,13.709
 julia-mg,cpu,f64,supg,80,6561,10,2.154e-10,true,1e-09,34.217,40.923
 julia-mg,cpu,f64,supg,160,25921,10,1.531e-10,true,1e-09,120.983,122.731
+julia-mg,cpu,f64,galerkin,320,103041,9,2.180e-10,true,1e-09,180.537,189.120
+julia-mg,cpu,f64,galerkin,640,410881,9,2.302e-10,true,1e-09,721.696,741.100
+julia-mg,cpu,f64,supg,320,103041,9,8.763e-10,true,1e-09,416.365,419.808
+julia-mg,cpu,f64,supg,640,410881,9,6.452e-10,true,1e-09,1630.413,1649.089

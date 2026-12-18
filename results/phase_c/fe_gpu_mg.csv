@@ -1,0 +1,17 @@
+tool,device,precision,scheme,N,dofs,gmres_iters,residual,converged,rtol,solve_best_ms,solve_median_ms
+julia-mg,cuda,f32,galerkin,40,1681,6,1.610e-06,true,1e-05,50.667,52.045
+julia-mg,cuda,f32,galerkin,80,6561,6,1.331e-06,true,1e-05,45.615,52.147
+julia-mg,cuda,f32,galerkin,160,25921,6,1.072e-06,true,1e-05,48.672,53.024
+julia-mg,cuda,f32,supg,40,1681,6,1.757e-06,true,1e-05,29.144,42.883
+julia-mg,cuda,f32,supg,80,6561,6,1.468e-06,true,1e-05,36.064,38.928
+julia-mg,cuda,f32,supg,160,25921,5,7.214e-06,true,1e-05,32.610,38.511
+julia-mg,cuda,f64,galerkin,40,1681,9,1.381e-10,true,1e-09,44.649,89.161
+julia-mg,cuda,f64,galerkin,80,6561,9,2.210e-10,true,1e-09,49.744,55.077
+julia-mg,cuda,f64,galerkin,160,25921,9,2.268e-10,true,1e-09,58.166,61.419
+julia-mg,cuda,f64,supg,40,1681,10,1.734e-10,true,1e-09,53.784,55.444
+julia-mg,cuda,f64,supg,80,6561,10,2.154e-10,true,1e-09,55.183,56.374
+julia-mg,cuda,f64,supg,160,25921,10,1.531e-10,true,1e-09,70.441,71.466
+julia-mg,cuda,f32,galerkin,320,103041,6,9.797e-07,true,1e-05,57.170,68.311
+julia-mg,cuda,f32,galerkin,640,410881,5,1.236e-05,true,1e-05,36.954,79.929
+julia-mg,cuda,f32,supg,320,103041,5,4.579e-06,true,1e-05,22.919,27.102
+julia-mg,cuda,f32,supg,640,410881,5,2.964e-06,true,1e-05,23.046,28.282
