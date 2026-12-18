@@ -4,3 +4,5 @@ examples/output/
 *.vti
 *.pvti
 .DS_Store
+# intermediate per-frame CSVs for tools/animate.py (regenerable)
+results/phase_c/anim/
