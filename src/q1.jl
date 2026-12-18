@@ -253,14 +253,12 @@ q1_stencil_launch!(backend::KernelAbstractions.Backend, out, v, κ, q::Q1Data{D}
 # as for the reductions. Same arithmetic, same results.
 function q1_stencil_launch!(::KernelAbstractions.CPU, out::AbstractArray{T,D}, v, κ, q::Q1Data{D},
                             cM, cK, accumulate) where {T,D}
-    R = CartesianIndices(ntuple(d -> (q.ng + 2):(q.ng + q.N[d]), Val(D)))   # interior nodes
-    slabs = axes(R)[end]
-    ntask = min(Threads.nthreads(), length(slabs))
+    rngs = ntuple(d -> (q.ng + 2):(q.ng + q.N[d]), Val(D))   # interior-node index range per dim
+    ntask = min(Threads.nthreads(), length(rngs[D]))
     if ntask == 1
-        _q1_stencil_loop!(out, v, κ, q, cM, cK, accumulate, R)
+        _q1_stencil_loop!(out, v, κ, q, cM, cK, accumulate, CartesianIndices(rngs))
     else
-        @sync for slab in Iterators.partition(slabs, cld(length(slabs), ntask))
-            Rs = CartesianIndices((Base.front(axes(R))..., slab))
+        @sync for Rs in slab_partition(rngs, ntask)
             Threads.@spawn _q1_stencil_loop!(out, v, κ, q, cM, cK, accumulate, Rs)
         end
     end

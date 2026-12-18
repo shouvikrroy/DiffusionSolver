@@ -101,16 +101,29 @@ function local_reduce2(backend::KernelAbstractions.Backend, f::F, d, ::Type{T}, 
     return (s[1], s[2])
 end
 
+"""
+    slab_partition(rngs, ntask) -> generator of CartesianIndices
+
+Split the box `CartesianIndices(rngs)` into at most `ntask` disjoint pieces along the last
+(slowest) axis, one piece per thread. Pass the actual index ranges `rngs` (possibly offset,
+e.g. `3:41`), never `axes(R)`: `axes` normalises every axis to a 1-based `OneTo`, which would
+shift each piece off the real cells and silently drop the last ones in each direction (a bug
+that only shows up once `ntask > 1`). The pieces together cover `rngs` exactly, without overlap.
+"""
+function slab_partition(rngs::NTuple{D,<:AbstractUnitRange}, ntask::Integer) where {D}
+    last = rngs[D]
+    width = cld(length(last), max(ntask, 1))
+    return (CartesianIndices((Base.front(rngs)..., slab)) for slab in Iterators.partition(last, width))
+end
+
 # CPU: barriers are expensive when work-items are emulated, so use plain Julia loops,
 # split across Julia threads by slabs of the slowest index (start julia with -t N).
 function local_reduce2(::KernelAbstractions.CPU, f::F, d, ::Type{T}, args...) where {F,T}
     R = interior_indices(d)
-    nslab = size(R)[end]
-    ntask = min(Threads.nthreads(), nslab)
+    rngs = R.indices
+    ntask = min(Threads.nthreads(), length(rngs[end]))
     ntask == 1 && return _reduce2_serial(f, R, T, args)
-    chunks = Iterators.partition(axes(R)[end], cld(nslab, ntask))
-    tasks = map(chunks) do slab
-        Rs = CartesianIndices((Base.front(axes(R))..., slab))
+    tasks = map(slab_partition(rngs, ntask)) do Rs
         Threads.@spawn _reduce2_serial(f, Rs, T, args)
     end
     parts = fetch.(tasks)

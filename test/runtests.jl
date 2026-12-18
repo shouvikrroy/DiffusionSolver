@@ -45,6 +45,23 @@ end
     @test_throws ArgumentError SerialDecomposition(g; ghost_width=0)
 end
 
+@testset "slab_partition covers the index box exactly (threaded CPU work split)" begin
+    sp = DiffusionSolver.slab_partition
+    # Offset ranges are the regression case: the threaded reduction and Q1 stencil used to
+    # split axes(R), which Base renumbers to a 1-based OneTo. That shifted every piece off the
+    # real cells and dropped the last node/cell per direction, but only once ntask > 1 — so the
+    # serial tests stayed green while multithreaded runs returned wrong (non-finite) results.
+    for rngs in ((3:41, 3:41), (2:10, 2:10, 2:7), (1:5,), (4:4, 2:9), (2:2, 2:2))
+        full = vec(collect(CartesianIndices(rngs)))
+        for ntask in 1:10
+            pieces = collect(sp(rngs, ntask))
+            idx = reduce(vcat, (vec(collect(p)) for p in pieces))
+            @test sort(idx) == sort(full)          # exact coverage, no drops, no duplicates
+            @test length(pieces) <= max(ntask, 1)  # at most one piece per task
+        end
+    end
+end
+
 @testset "operator symmetry (required by CG)" begin
     for D in (2, 3)
         dc = SerialDecomposition(unit_grid(D, 6))
