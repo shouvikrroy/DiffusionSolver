@@ -19,8 +19,10 @@ const NS      = length(ARGS) >= 2 ? parse.(Int, split(ARGS[2], ",")) : [40, 80, 
 const NREP    = length(ARGS) >= 3 ? parse(Int, ARGS[3]) : 5
 const DEVICE  = length(ARGS) >= 4 ? ARGS[4] : "cpu"        # cpu | cuda
 const PREC    = length(ARGS) >= 5 ? ARGS[5] : "f64"        # f64 | f32
+const PRECOND = length(ARGS) >= 6 ? ARGS[6] : "jacobi"     # jacobi | mg (Q1 geometric multigrid)
 const T       = PREC == "f32" ? Float32 : Float64
 const RTOL    = T == Float32 ? 1e-5 : 1e-9                 # f32 cannot reach 1e-9 relative
+const TOOL    = PRECOND == "mg" ? "julia-mg" : "julia"     # label rows by preconditioner
 
 DEVICE == "cuda" && @eval import CUDA                      # import: CUDA exports its own CG
 backend() = DEVICE == "cuda" ? getfield(Main, :CUDA).CUDABackend() : DiffusionSolver.default_backend()
@@ -47,8 +49,9 @@ function build(name, N)
     sp = Q1Space(grid; backend=backend())
     u = Field(:u, sp)
     terms = (Diffusion(T(KAPPA)), Advection(T.(AVEL), scheme_for(name); implicit=true))
+    prec = PRECOND == "mg" ? Multigrid() : nothing
     fp = FieldProblem(u, layer_bcs(), terms;
-                      linsolver=GMRES(rtol=RTOL, restart=120, maxiter=200_000))
+                      linsolver=GMRES(rtol=RTOL, restart=120, maxiter=200_000, preconditioner=prec))
     mp = MultiPhysicsProblem(fp)
     sync() = DiffusionSolver.synchronize_backend(sp)
     solve!() = (fill!(u.data, 0); solve_steady!(mp))
@@ -60,8 +63,8 @@ const HEADER = "tool,device,precision,scheme,N,dofs,gmres_iters,residual,converg
 mkpath(dirname(abspath(OUTFILE)))
 isfile(OUTFILE) || open(io -> println(io, HEADER), OUTFILE, "w")
 
-@printf("julia  device=%s  precision=%s  rtol=%.0e  threads=%d  blas=%d\n",
-        DEVICE, PREC, RTOL, Threads.nthreads(), BLAS.get_num_threads())
+@printf("%s  device=%s  precision=%s  precond=%s  rtol=%.0e  threads=%d  blas=%d\n",
+        TOOL, DEVICE, PREC, PRECOND, RTOL, Threads.nthreads(), BLAS.get_num_threads())
 @printf("%-9s %5s %9s %8s %11s %5s %11s %11s\n",
         "scheme", "N", "dofs", "iters", "residual", "conv", "best(ms)", "med(ms)")
 for name in ("galerkin", "supg"), N in NS
@@ -71,7 +74,7 @@ for name in ("galerkin", "supg"), N in NS
         st = fp.last_stats; dofs = (N + 1)^2
         st.converged || @warn "GMRES not converged" scheme=name N iters=st.iterations
         open(OUTFILE, "a") do io
-            println(io, join(("julia", DEVICE, PREC, name, N, dofs, st.iterations,
+            println(io, join((TOOL, DEVICE, PREC, name, N, dofs, st.iterations,
                               @sprintf("%.3e", st.residual), st.converged, @sprintf("%.0e", RTOL),
                               @sprintf("%.3f", 1e3best), @sprintf("%.3f", 1e3med)), ","))
         end

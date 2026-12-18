@@ -56,7 +56,11 @@ passes/iteration) with device-resident scalars; Q1 Galerkin FE (matches independ
 assembled M, K to 1e-12; second order; same accuracy as FV on the same grid); Q1 GPU
 slowdown fixed by computing element-matrix entries arithmetically (no run-time tuple
 indexing in kernels: it spills to local memory on GPUs); geometric multigrid
-preconditioner for FV (`CG(preconditioner=Multigrid())`, 8–9 iterations at any mesh size);
+preconditioner for FV (`CG(preconditioner=Multigrid())`, 8–9 iterations at any mesh size)
+and for Q1 (nodal bilinear transfers, R=Pᵀ full-weighting; `CG(preconditioner=Multigrid())`
+for symmetric diffusion and `GMRES(preconditioner=Multigrid())` for the non-symmetric SUPG
+operator; flat ~10 iterations at any mesh — Q1 SUPG N=160 drops 2.76 s → 0.12 s, ~4× faster
+than FEniCSx; `coarsen_term(::Advection)` rediscretises per level, SUPG τ follows the grid h);
 finite-volume advection (`Advection` term, `Upwind1`/`Central2`/`Limited` van Leer MUSCL;
 multi-layer ghost fill): explicitly (`implicit=false`, IMEX with implicit diffusion,
 CFL-limited, CG stays valid — Phase A) or implicitly (`implicit=true`, unconditionally
@@ -65,9 +69,10 @@ Jacobi precond, CGS2 orthogonalisation, true-residual stopping; verified cell P�
 0 → 220). Linear schemes have an exact `jvp!`; `Limited` uses the upwind Jacobian as a
 deferred correction (needs `nonlinear_maxiter>1`). The implicit Jacobian evaluates the
 velocity at t=0 (exact for a steady velocity; Newton corrects a time-dependent one).
-Not yet: Q1 GPU results; GPU timing of multigrid; Q1 multigrid (nodal transfers); red-black Gauss–Seidel
-smoother; MPI backend (`MPIDecomposition`, which Shouvik wants to write himself with
-guidance); Q2 elements; comparison with the lab solver.
+Not yet: Q1 GPU results; GPU timing of multigrid (Q1 multigrid should suit the GPU — flat,
+bandwidth-bound V-cycle + Float32 — but untested there); variable-κ Q1 coarsening; red-black
+Gauss–Seidel smoother; MPI backend (`MPIDecomposition`, which Shouvik wants to write himself
+with guidance); Q2 elements; comparison with the lab solver.
 Advection roadmap: Phase A (explicit FV) and Phase B (implicit FV + GMRES) done.
 Phase C (Q1 FE advection): steady Galerkin + SUPG done — `Advection(a, Galerkin())` and
 `Advection(a, SUPG(κ))` FE schemes (constant velocity, 1D/2D, 3D untested); C and C+S match
